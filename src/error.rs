@@ -157,14 +157,23 @@ fn code(text: &str) -> Option<Code> {
 }
 
 /// The server's `text`, safe to show and log: the password and the username replaced, also as
-/// `Debug` escapes them (async-imap formats a `NO`'s text with `Debug`), control characters
-/// dropped, and cut to 200 characters. The password goes first, so a username that contains it
-/// can't leave part of it.
+/// `LOGIN` quotes them, with a `\` before each `\` and `"`, which a server that echoes the command
+/// sends back, and as `Debug` escapes each of those (async-imap formats a `NO`'s text with
+/// `Debug`). Then control characters dropped, and cut to 200 characters. The password goes first,
+/// so a username that contains it can't leave part of it.
 pub(crate) fn server_text(text: &str, account: &ImapAccount) -> String {
     let mut text = text.to_owned();
     for secret in [&account.password, &account.username] {
-        let debug = format!("{secret:?}");
-        for form in [secret.as_str(), &debug[1..debug.len() - 1]] {
+        let quoted = secret.replace('\\', r"\\").replace('"', r#"\""#);
+        let mut forms = Vec::new();
+        for form in [secret.clone(), quoted] {
+            let debug = format!("{form:?}");
+            forms.push(debug[1..debug.len() - 1].to_owned());
+            forms.push(form);
+        }
+        // The longest first, so a shorter form can't cut a longer one and leave part of it.
+        forms.sort_by_key(|form| std::cmp::Reverse(form.len()));
+        for form in &forms {
             text = redact(&text, form);
         }
     }

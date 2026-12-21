@@ -27,13 +27,13 @@ fn app() -> Application {
 #[laravel::test(app = app)]
 async fn an_echoed_password_is_redacted_after_one_attempt(app: Application) {
     let logging = app.init_logging().unwrap();
-    // It sends the command back, password and all.
+    // It sends the command back, password and all, in the quotes and escapes LOGIN put it in.
     let server = Hostile::start(greeting(), |tag, command| {
         Reply::Send(format!("{tag} NO [AUTHENTICATIONFAILED] {command}\r\n"))
     })
     .await;
-    let account =
-        ImapAccount::new("localhost", "Sam@Example.com", "test-only-hunter2").port(server.port);
+    let account = ImapAccount::new("localhost", "Sam@Example.com", r#"test-only-"hunter\2"#)
+        .port(server.port);
 
     let error = support::imap(&account).start().await.unwrap_err();
     // As an app's job would.
@@ -50,13 +50,13 @@ async fn an_echoed_password_is_redacted_after_one_attempt(app: Application) {
         assert!(shown.contains("[redacted]"), "{shown}");
         let lowercase = shown.to_lowercase();
         assert!(
-            !lowercase.contains("hunter2") && !lowercase.contains("sam@"),
+            !lowercase.contains("hunter") && !lowercase.contains("sam@"),
             "{shown}"
         );
     }
     assert_eq!(server.connections(), 1);
     assert_eq!(
         server.commands(),
-        [r#"LOGIN "Sam@Example.com" "test-only-hunter2""#]
+        [r#"LOGIN "Sam@Example.com" "test-only-\"hunter\\2""#]
     );
 }

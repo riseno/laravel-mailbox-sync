@@ -99,7 +99,7 @@ Public suffixes such as `co.uk` parse, since there's no public suffix list.
 | `Misbehaved(String)` | `BAD`, a `NO` with no code to anything but `LOGIN`, a response over `max_message_size` plus 64 KiB, more than `max_bytes` plus 1 MiB in a run, a response sent in so many pieces that parsing it again and again would pass that too, a response that doesn't parse, or a `PREAUTH` greeting | No |
 | `Handler(laravel::Error)` | The route's handler returned an error | No |
 
-The text in the string variants is the server's, with the password and then the username replaced by `[redacted]` in their raw and `Debug`-escaped forms, whatever the case, control characters turned into spaces, and the result cut to 200 characters. Other encodings a hostile server could echo, such as the base64 of an `AUTHENTICATE PLAIN` line, aren't caught.
+The text in the string variants is the server's, with the password and then the username replaced by `[redacted]` as they are, as `LOGIN` quotes them, and `Debug`-escaped, whatever the case, control characters turned into spaces, and the result cut to 200 characters. Other encodings a hostile server could echo, such as the base64 of an `AUTHENTICATE PLAIN` line, aren't caught.
 
 ## Defaults and limits
 
