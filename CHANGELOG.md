@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.1.3
+
+Released on 2026-12-21. A server limiting the account, one that isn't IMAP and a missing folder are a `422`, with a code for each kind.
 
 - `FolderMissing`, `RateLimited` and `Misbehaved` render as a `422` with their message when a request returns them with `?`, as the other errors about the user's mailbox do, so an app can say that the provider is limiting the account or that the port isn't IMAP. Only `Handler` and `Config`, the app's own, are still a `500`. `RateLimited` is a `422`, not a `429`: a client that retries a `429` would only log in again.
 - `SyncError::code()`: a name for each kind that doesn't change, such as `rate_limited`, for an app's JSON body.

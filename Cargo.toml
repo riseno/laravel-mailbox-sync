@@ -1,6 +1,6 @@
 [package]
 name = "laravel-mailbox-sync"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 rust-version = "1.99"
 description = "Fetches mail from IMAP mailboxes in Laravel Rust, and hands it to laravel-mailbox's routes."
