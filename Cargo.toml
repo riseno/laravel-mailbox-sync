@@ -1,6 +1,6 @@
 [package]
 name = "laravel-mailbox-sync"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.99"
 description = "Fetches mail from IMAP mailboxes in Laravel Rust, and hands it to laravel-mailbox's routes."
@@ -16,7 +16,7 @@ exclude = [".env", "*.sqlite*"]
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false }
 # 0.3.2 for `InboundEmail::with_fetched_from`. Its `from_mime` parses the headers and the bodies.
-laravel-mailbox = "0.3.2"
+laravel-mailbox = ">=0.3.2, <0.5"
 # The parser laravel-mailbox uses, to find a message's one `From` address.
 mail-parser = "1.0"
 # async-imap's default runtime is async-std. It re-exports imap-proto, the parser the stream guard

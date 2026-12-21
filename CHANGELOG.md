@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.2
+
+Released on 2026-12-21. Accepts laravel-mailbox 0.4.
+
+- `laravel-mailbox` is now `>=0.3.2, <0.5`, so 0.3.2 and later 0.3 releases and 0.4 both work. No change to this crate's API.
+
 ## 0.1.1
 
 Released on 2026-12-21. A handler can defer a message.

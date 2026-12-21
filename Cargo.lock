@@ -1581,9 +1581,9 @@ dependencies = [
 
 [[package]]
 name = "laravel-mailbox"
-version = "0.3.2"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c826b686bd33653e058421b86c6729af32e3eace2fdeaa95a113dd8704ef5f7b"
+checksum = "d7d80ac7edc234c800a63f610d54a34784c3cbb57daaf6067da46db5c5a5ada6"
 dependencies = [
  "base64",
  "futures-util",
@@ -1603,7 +1603,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-mailbox-sync"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-channel 2.5.0",
  "async-imap",

@@ -9,7 +9,7 @@ A family connects its iCloud, Yahoo or Fastmail mailbox with an app password, an
 ## Requirements
 
 - Rust 1.99 or newer
-- `laravel-rust` 0.4.0 and `laravel-mailbox` 0.3.2 or newer
+- `laravel-rust` 0.4.0 and `laravel-mailbox` 0.3.2 or newer (0.4 too)
 
 ## Install
 
