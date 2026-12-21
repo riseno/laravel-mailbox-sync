@@ -33,7 +33,7 @@ tokio = { version = "1", features = ["io-util", "net", "time"] }
 tokio-rustls = { version = "0.26", default-features = false }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt", "test-util"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "test-util"] }
 
 # On macOS, the huge-literal test reads its peak memory with getrusage.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
