@@ -110,21 +110,22 @@ struct Header {
 }
 
 impl Header {
-    fn parse(attributes: &[AttributeValue<'_>]) -> Self {
-        let mut header = Self::default();
+    /// Adds what a `FETCH` reply says. A server may report another client's flag change on its
+    /// own, as Dovecot does after the command's reply, or split one reply in two, so a reply
+    /// without these attributes leaves the earlier ones.
+    fn add(&mut self, attributes: &[AttributeValue<'_>]) {
         for attribute in attributes {
             match attribute {
-                AttributeValue::Rfc822Size(size) => header.size = Some(*size),
-                AttributeValue::InternalDate(date) => header.received = internal_date(date),
+                AttributeValue::Rfc822Size(size) => self.size = Some(*size),
+                AttributeValue::InternalDate(date) => self.received = internal_date(date),
                 AttributeValue::BodySection {
                     section: Some(SectionPath::Full(MessageSection::Header)),
                     data: Some(fields),
                     ..
-                } => header.from = sender(fields),
+                } => self.from = sender(fields),
                 _ => {}
             }
         }
-        header
     }
 
     /// From a sender, and received at `floor` or later, which keeps out old mail moved into the
@@ -190,7 +191,7 @@ where
         if let Some((uid, attributes)) = fetched(response)
             && candidates.contains(&uid)
         {
-            headers.insert(uid, Header::parse(attributes));
+            headers.entry(uid).or_default().add(attributes);
         }
     })
     .await?;
@@ -867,6 +868,36 @@ mod tests {
             "UID FETCH 3 (UID RFC822.SIZE INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM)])"
         );
         assert_eq!(cursor.next_uid, 4);
+    }
+
+    #[laravel::test(app = create)]
+    async fn a_flag_change_after_the_header_prefetch_keeps_the_message(app: Application) {
+        // Another client read the message meanwhile. Dovecot reports that after the command's own
+        // reply, and a server may include the UID, as it must in a UID command's own replies.
+        let account = account();
+        let imap = Imap::new(&account).from(["westfield.sch.uk"]);
+        let mut cursor = cursor();
+        let messages = vec![message(3, "head@westfield.sch.uk", NEW).subject("read")];
+
+        let (result, _) = sync(
+            &imap,
+            &mut cursor,
+            folder(4),
+            messages,
+            |tag, command, reply| {
+                if command.contains("HEADER.FIELDS") {
+                    let done = format!("{tag} OK Done\r\n");
+                    let seen = "* 3 FETCH (UID 3 FLAGS (\\Seen))\r\n";
+                    reply.replace(&done, &format!("{seen}{done}"))
+                } else {
+                    reply
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(result.unwrap().delivered, 1);
+        assert_eq!(delivered(&app).await, ["read"]);
     }
 
     #[laravel::test(app = create)]
