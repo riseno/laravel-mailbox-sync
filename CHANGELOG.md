@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.1.1
+
+Released on 2026-12-21. A handler can defer a message.
 
 - `Defer`: a handler returns `Err(Defer.into())` to leave a message for a later run without using one of its `tries`, such as when an app's hourly intake limit is spent. Before, that counted as a failure, and after 5 runs the message was skipped as `HandlerFailed` with nothing wrong with it. The run stops at the message, with the cursor before it, and returns `Ok`. The messages after it wait too, so none is handed over before it.
 - `Synced::deferred: Option<Deferred>`, with `Deferred { uid, runs }`: the message the handler deferred, and how many runs in a row deferred it, so a deferral that never ends shows as a growing count. `more` isn't set with it, and `checked_at` doesn't move.
