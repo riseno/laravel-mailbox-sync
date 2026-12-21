@@ -13,7 +13,7 @@ use tokio::time::{Instant, Sleep, sleep};
 pub(crate) struct Limits {
     /// Bytes in one response, a message's literal included.
     pub response: usize,
-    /// Bytes in the whole run.
+    /// Bytes in the whole run, and bytes parsed again for a response that came in pieces.
     pub total: usize,
 }
 
@@ -35,6 +35,11 @@ pub(crate) struct Limits {
 /// emails the user stop the mailbox for good, with `BODYSTRUCTURE (` in a `From` that the search
 /// matches.
 ///
+/// The parser can't carry on where it stopped, so a response that isn't whole yet is parsed again
+/// from its start after each read. A literal says how many bytes to wait for, but a long line
+/// without one costs the square of its length. So the bytes parsed again count against
+/// [`Limits::total`] too, which bounds a server that sends one a few bytes at a time.
+///
 /// It also counts the bytes against [`Limits::total`], fails a read after the server is silent
 /// for the read timeout as `TimedOut`, and, when the server closes the connection after a `BYE`,
 /// fails the read as `ConnectionAborted` with the `BYE`'s text, so a `BYE [UNAVAILABLE]` reads as
@@ -49,6 +54,7 @@ pub(crate) struct Guarded<S> {
     needs: usize,
     limits: Limits,
     read: usize,
+    reparsed: usize,
     timeout: Duration,
     deadline: Pin<Box<Sleep>>,
     bye: Option<String>,
@@ -63,6 +69,7 @@ impl<S> Guarded<S> {
             needs: 0,
             limits,
             read: 0,
+            reparsed: 0,
             timeout,
             deadline: Box::pin(sleep(timeout)),
             bye: None,
@@ -107,6 +114,10 @@ impl<S> Guarded<S> {
                     self.needs = 0;
                 }
                 Err(nom::Err::Incomplete(needed)) => {
+                    self.reparsed = self.reparsed.saturating_add(next.len());
+                    if self.reparsed > self.limits.total {
+                        return Err(misbehaved("The server sent a response in too many pieces."));
+                    }
                     let more = match needed {
                         Needed::Size(more) => more.get(),
                         Needed::Unknown => 1,
@@ -338,6 +349,22 @@ mod tests {
         let (_, result) = read(&server, LIMITS).await;
 
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn refuses_a_long_line_that_has_to_be_parsed_again_and_again() {
+        // The parser starts again from the line's start after each 16 KiB read, so 600 KiB with
+        // no literal costs about 11 MiB of parsing, over the run's byte limit.
+        let server = [b"* SEARCH".as_slice(), &b" 1".repeat(300 * 1024), b"\r\n"].concat();
+        let limits = Limits {
+            response: 1024 * 1024,
+            total: 1024 * 1024,
+        };
+
+        let (taken, result) = read(&server, limits).await;
+
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(taken.is_empty());
     }
 
     #[tokio::test]
