@@ -63,7 +63,7 @@ let account = ImapAccount::new("imap.fastmail.com", "sam@example.com", app_passw
 let cursor = Imap::new(&account).start().await?;
 ```
 
-`start` logs in, `EXAMINE`s the folder, reads its `UIDVALIDITY` and `UIDNEXT`, and logs out. Run it in the request that takes the app password, so a wrong one fails there: it returns `SyncError::AuthFailed`, and the user can try again. The cursor it returns starts at the folder's next message, with `since` set to now, so nothing received before connecting is ever fetched.
+`start` logs in, `EXAMINE`s the folder, reads its `UIDVALIDITY` and `UIDNEXT`, and logs out. Run it in the request that takes the app password, so a wrong one fails there: it returns `SyncError::AuthFailed`, and the user can try again. Rate-limit that request for each user: each call is a login, from your servers' addresses, to a server the user names, so unthrottled it lets anyone test passwords against iCloud or Gmail, and the provider may then block your addresses for every family. The cursor it returns starts at the folder's next message, with `since` set to now, so nothing received before connecting is ever fetched.
 
 Store the cursor, then hand it to each `sync`. It reads `INBOX`; `.folder("Receipts")` reads another one, and only that one. The cursor remembers its folder, and `sync` refuses a cursor made for a different one.
 
@@ -103,6 +103,8 @@ A run:
 
 **The handler's `fetched_from` is the username you logged in with.** For iCloud, that is the name part, such as `sam`, not `sam@icloud.com`.
 
+**Make `deliver_to` match the route meant for that mailbox.** A `to` route tries the envelope recipient first, then the message's own `To` and `Cc`, and on fetched mail those are whatever the sender wrote. So if `deliver_to` matched no route, a `To: jones@housebell.app` would pick the Joneses' handler for the Smiths' mail. For the same reason, don't let a `cc` route pick a tenant.
+
 ## Choose the senders
 
 ```rust
@@ -126,7 +128,7 @@ A message with two `From` headers, or two addresses in one, matches no sender. P
 let sender = Sender::parse(&form.sender).ok_or("Enter a domain or an email address")?;
 ```
 
-A string in `.from(..)` that doesn't parse makes `sync` return `SyncError::Config` before it connects, so nothing a user types can change an IMAP command. Public suffixes such as `co.uk` do parse, since the crate has no public suffix list, so reject them yourself if a family could type one.
+A string in `.from(..)` that doesn't parse makes `sync` return `SyncError::Config` before it connects, so nothing a user types can change an IMAP command. Public suffixes such as `co.uk` do parse, since the crate has no public suffix list, so reject them yourself if a family could type one. A shared provider's domain, such as `gmail.com` or `icloud.com`, matches everyone with an address there: for a person on one, use their address.
 
 A sender you add later matches mail from then on only: one cursor stays simple and exact.
 
