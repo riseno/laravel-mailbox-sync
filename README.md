@@ -270,6 +270,14 @@ Checked on 2026-12-21. The crate speaks IMAP on 993 with implicit TLS, so a prov
 | Gmail | `imap.gmail.com` | An [app password](https://support.google.com/accounts/answer/185833), for personal accounts with 2-Step Verification. Not for work or school accounts, nor under Advanced Protection | Google calls app passwords "not recommended" and could end them. IMAP is always on since January 2025, and the daily download limit is far above what a sync uses. A Gmail account's own password doesn't work |
 | Other | The host the user types | A password or app password | Port 993 with implicit TLS. A server that only offers STARTTLS on 143 isn't supported |
 
+**Not yet tested against live providers.** The crate is tested against Dovecot and a scripted hostile server, not against iCloud, Yahoo, Fastmail or Gmail. Expect to find, on a real provider:
+
+- **Search lag.** A message may not be in the server's search index when it arrives. Each run searches the last run's new mail again, which covers a lag up to one run's interval, but a longer one still loses mail.
+- **Quirks.** A provider may word a `NO` differently, format a fetch reply in a way the crate doesn't expect (it fails the run as `Misbehaved`, naming the fetch, rather than losing the mail), or throttle logins from cloud addresses.
+- **Clock skew.** `since` is your server's clock, compared with the provider's `INTERNALDATE` to the second. A provider's clock that runs behind yours drops mail for the length of the skew after connecting.
+
+Try a new provider with a test mailbox first, and report what you find.
+
 **Outlook.com and Microsoft 365 aren't supported yet.** Microsoft ended basic authentication for Outlook accounts on 16 September 2024, and its IMAP settings ask for OAuth2. Whether an app password still logs in is unverified, and likely not. They wait for XOAUTH2 or Microsoft Graph.
 
 If you show a list of providers in your app, fix their hosts, and offer a typed host only under "Other", so a typo-squatted host can't get a password.

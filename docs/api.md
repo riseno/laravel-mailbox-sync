@@ -27,13 +27,13 @@ Every public item is at the crate root, as `laravel_mailbox_sync::Name`. The [RE
 
 ## The builder
 
-`Imap<'a>` is `#[must_use]`. Each method but `start` and `sync` takes and returns the builder.
+`Imap<'a>` is `#[must_use]`. Each method but `start`, `check` and `sync` takes and returns the builder.
 
 | Item | What it does |
 | --- | --- |
 | `Imap::new(&account)` | Reads `INBOX`, with the defaults below |
 | `.folder(folder)` | Reads another folder, and only that one |
-| `.from(senders)` | The senders whose mail is fetched: anything `IntoIterator` of items that are `ToString`, such as `&str`s or `Sender`s. Each is re-parsed with `Sender::parse`, and one that fails makes `sync` return `Config` |
+| `.from(senders)` | The senders whose mail is fetched: anything `IntoIterator` of items that are `ToString`, such as `&str`s or `Sender`s. Each is re-parsed with `Sender::parse`, and one that fails makes `sync` return `Invalid` |
 | `.deliver_to(address)` | The envelope recipient each message is handed over with, which your `Mailbox::to` routes match. Required by `sync` |
 | `.max_messages(n: usize)` | The most messages a run hands over |
 | `.max_message_size(bytes: usize)` | The largest message downloaded. A larger one is `Skipped` as `TooLarge` |
