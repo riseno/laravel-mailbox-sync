@@ -1,7 +1,6 @@
 use std::time::Duration;
 
-use crate::connection;
-use crate::{Cursor, ImapAccount, Sender, SyncError, Synced};
+use crate::{Cursor, ImapAccount, Sender, SyncError, Synced, connection, sync};
 
 /// Reads one folder of an [`ImapAccount`]: [`start`](Self::start) when the user connects it, then
 /// [`sync`](Self::sync) on a schedule.
@@ -76,7 +75,8 @@ impl<'a> Imap<'a> {
     }
 
     /// The envelope recipient each message is handed over with, which your mailbox's `to` routes
-    /// match, as for a forwarded email.
+    /// match, as for a forwarded email. Without it, `sync` returns [`SyncError::Config`] before
+    /// connecting.
     pub fn deliver_to(mut self, address: impl Into<String>) -> Self {
         self.deliver_to = Some(address.into());
         self
@@ -94,7 +94,9 @@ impl<'a> Imap<'a> {
         self
     }
 
-    /// The most bytes a run downloads, plus 1 MiB for the protocol.
+    /// The most bytes of messages a run downloads. The messages past it wait for the next run,
+    /// and a server that sends more than this, plus 1 MiB for the protocol, fails the run as
+    /// [`SyncError::Misbehaved`].
     pub fn max_bytes(mut self, bytes: usize) -> Self {
         self.max_bytes = bytes;
         self
@@ -141,20 +143,39 @@ impl<'a> Imap<'a> {
         .await
     }
 
-    /// Fetches the new mail from the senders, hands each message to the mailbox routes, and moves
-    /// `cursor` past it. After an error, save the cursor anyway: it has moved past each message
-    /// handed over.
+    /// Fetches the new mail from the senders, hands each message to the mailbox routes, with
+    /// [`deliver_to`](Self::deliver_to) as its envelope recipient and the username as its
+    /// `fetched_from`, and moves `cursor` past it. After an error, save the cursor anyway: it has
+    /// moved past each message handed over, and stays before one whose handler failed.
+    ///
+    /// The folder is `EXAMINE`d and every fetch is `BODY.PEEK`, so no flag changes. Only the
+    /// `From` headers of the search's matches, and the bodies of exact matches, are downloaded.
+    /// It needs the application context, as `receive` does.
     pub async fn sync(&self, cursor: &mut Cursor) -> Result<Synced, SyncError> {
         if self.invalid_sender {
             return Err(SyncError::Config(
                 "A sender in `from` isn't a domain or an email address.".into(),
             ));
         }
-        let _ = cursor;
-        // TODO(P1): the sync engine, plan §2.2, under `self.within_timeout`: `connection::open`,
-        // `connection::examine`, the search, the header prefetch with `Sender::matches`, the body
-        // fetch and the hand-off through `laravel_mailbox::receive`, moving the cursor.
-        todo!("the sync engine (P1)")
+        let Some(deliver_to) = &self.deliver_to else {
+            return Err(SyncError::Config(
+                "Set `deliver_to`, the address the mailbox routes match.".into(),
+            ));
+        };
+        if cursor.folder != self.folder {
+            return Err(SyncError::Config(
+                "The cursor is for another folder. Make one for this folder with `start`.".into(),
+            ));
+        }
+
+        self.within_timeout(async {
+            let mut session = connection::open(self).await?;
+            let folder = connection::examine(&mut session, &self.folder, self.account).await?;
+            let synced = sync::run(self, &mut session, &folder, deliver_to, cursor).await?;
+            let _ = session.logout().await;
+            Ok(synced)
+        })
+        .await
     }
 
     /// `work`, cut off after the run's timeout.

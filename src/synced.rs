@@ -6,7 +6,7 @@ pub struct Synced {
     pub delivered: usize,
     /// The messages from your senders that weren't handed over, and why.
     pub skipped: Vec<Skipped>,
-    /// Whether messages were left for the next run, past `max_messages`.
+    /// Whether messages were left for the next run, past `max_messages` or `max_bytes`.
     pub more: bool,
 }
 

@@ -15,6 +15,8 @@ exclude = [".env", "*.sqlite*"]
 
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false }
+# 0.3.2 for `InboundEmail::with_fetched_from`. Its `from_mime` parses the headers and the bodies.
+laravel-mailbox = "0.3.2"
 # async-imap's default runtime is async-std. It re-exports imap-proto, the parser the stream guard
 # asks too, and nom is the version imap-proto parses with.
 async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio"] }

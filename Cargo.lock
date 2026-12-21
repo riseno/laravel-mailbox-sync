@@ -1054,6 +1054,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
+name = "hashify"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "04a037b1848eada162d6534c206770180e6bfc0eaa97292250c3e7179d8b1f73"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1569,11 +1580,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "laravel-mailbox"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c826b686bd33653e058421b86c6729af32e3eace2fdeaa95a113dd8704ef5f7b"
+dependencies = [
+ "base64",
+ "futures-util",
+ "laravel-rust",
+ "mail-parser",
+ "multer",
+ "regex",
+ "ring",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "laravel-mailbox-sync"
 version = "0.1.0"
 dependencies = [
  "async-channel 2.5.0",
  "async-imap",
+ "laravel-mailbox",
  "laravel-rust",
  "libc",
  "log",
@@ -2179,6 +2213,19 @@ checksum = "066112dbd8dc56cfff1dac9b11af2fafbd6ecc178c9856e86d34389c61bb39c5"
 dependencies = [
  "encodify",
  "web-time",
+]
+
+[[package]]
+name = "mail-parser"
+version = "1.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6379255df2007202a5aa9999f2fccbff6d74607e04a5692d708eda01c366a1c7"
+dependencies = [
+ "encodify",
+ "encoding_rs",
+ "hashify",
+ "memchr",
+ "simdutf8",
 ]
 
 [[package]]

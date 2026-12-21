@@ -1,0 +1,918 @@
+//! The sync engine: search the folder for the senders' new mail, check each candidate's `From`,
+//! `INTERNALDATE` and size from its headers, then download the ones that pass one at a time,
+//! hand each to the mailbox routes and move the cursor past it.
+
+mod search;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use async_imap::Session;
+use async_imap::error::Error;
+use async_imap::imap_proto::{
+    AttributeValue, MailboxDatum, MessageSection, Response, SectionPath, Status,
+};
+use laravel::time::Timestamp;
+use laravel::time::fmt::strtime;
+use laravel_mailbox::InboundEmail;
+use tokio::io::{AsyncRead, AsyncWrite};
+
+use crate::connection::Folder;
+use crate::{Cursor, Imap, ImapAccount, Sender, SkipReason, Skipped, SyncError, Synced};
+
+/// Syncs `folder`, which `session` has `EXAMINE`d, handing each message to the routes with
+/// `deliver_to` as its envelope recipient.
+pub(crate) async fn run<S>(
+    imap: &Imap<'_>,
+    session: &mut Session<S>,
+    folder: &Folder,
+    deliver_to: &str,
+    cursor: &mut Cursor,
+) -> Result<Synced, SyncError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + fmt::Debug + Send,
+{
+    // A new `UIDVALIDITY` means the folder was rebuilt, and its old UIDs mean nothing. So look
+    // again from a day before the last run that finished. The handler dedupes the overlap by
+    // `Message-ID`. The cursor takes the new `UIDVALIDITY` only once a message is past, so a run
+    // that fails before then rebuilds again.
+    // ponytail: a rebuild that stops early (`more`, or a handler error) carries on as a normal
+    // run, from `since` rather than that day, so it may hand over more repeats. A field in
+    // `Cursor` would keep the rebuild's start, if repeats ever matter.
+    let (mut next_uid, floor) = if folder.uid_validity == cursor.uid_validity {
+        (cursor.next_uid, cursor.since)
+    } else {
+        (1, cursor.since.max(search::day_before(cursor.checked_at)))
+    };
+
+    let mut found = BTreeSet::new();
+    for search in search::searches(&imap.senders, next_uid, floor) {
+        command(session, &search, imap.account, |response| {
+            if let Response::MailboxData(MailboxDatum::Search(uids)) = response {
+                // `n:*` always includes the folder's last message, even when it's below `n`.
+                // Mail from `UIDNEXT` on arrived after `EXAMINE`, and waits for the next run, so
+                // the cursor never passes the `UIDNEXT` it ends at.
+                let wanted = next_uid..folder.uid_next;
+                found.extend(uids.iter().filter(|uid| wanted.contains(uid)));
+            }
+        })
+        .await?;
+    }
+    let mut synced = Synced {
+        more: found.len() > imap.max_messages,
+        ..Synced::default()
+    };
+    let candidates: BTreeSet<u32> = found.into_iter().take(imap.max_messages).collect();
+
+    let headers = prefetch(session, &candidates, imap.account).await?;
+    let mut downloaded = 0usize;
+    for uid in candidates {
+        let wanted = headers
+            .get(&uid)
+            .filter(|header| header.wanted(&imap.senders, floor));
+        if let Some(header) = wanted {
+            let size = header.size.map_or(0, |size| size as usize);
+            if size > imap.max_message_size {
+                synced.skipped.push(Skipped {
+                    uid,
+                    reason: SkipReason::TooLarge,
+                });
+            } else if downloaded > 0 && downloaded.saturating_add(size) > imap.max_bytes {
+                // The run's bytes are spent, so the rest waits for the next run.
+                synced.more = true;
+                break;
+            } else {
+                downloaded += hand_over(imap, session, uid, deliver_to, &mut synced).await?;
+            }
+        }
+        // Handed over, skipped or not from a sender: either way, the next run starts after it.
+        next_uid = uid.saturating_add(1);
+        cursor.uid_validity = folder.uid_validity;
+        cursor.next_uid = next_uid;
+    }
+
+    if !synced.more {
+        cursor.uid_validity = folder.uid_validity;
+        cursor.next_uid = next_uid.max(folder.uid_next);
+        cursor.checked_at = laravel::now().timestamp();
+    }
+    Ok(synced)
+}
+
+/// What the header prefetch says about a candidate.
+#[derive(Default)]
+struct Header {
+    size: Option<u32>,
+    received: Option<Timestamp>,
+    /// The first address in `From`.
+    from: Option<String>,
+}
+
+impl Header {
+    fn parse(attributes: &[AttributeValue<'_>]) -> Self {
+        let mut header = Self::default();
+        for attribute in attributes {
+            match attribute {
+                AttributeValue::Rfc822Size(size) => header.size = Some(*size),
+                AttributeValue::InternalDate(date) => header.received = internal_date(date),
+                AttributeValue::BodySection {
+                    section: Some(SectionPath::Full(MessageSection::Header)),
+                    data: Some(fields),
+                    ..
+                } => {
+                    header.from = InboundEmail::from_mime(fields.to_vec())
+                        .and_then(|email| email.from)
+                        .map(|from| from.email);
+                }
+                _ => {}
+            }
+        }
+        header
+    }
+
+    /// From a sender, and received at `floor` or later, which keeps out old mail moved into the
+    /// folder, since it gets a new UID but keeps its `INTERNALDATE`.
+    fn wanted(&self, senders: &[Sender], floor: Timestamp) -> bool {
+        self.received.is_some_and(|received| received >= floor)
+            && from_a_sender(senders, self.from.as_deref())
+    }
+}
+
+/// IMAP's `FROM` is a substring match, which `westfield.sch.uk` also passes for
+/// `evil-westfield.sch.uk.example` and for a display name, so the address is checked exactly.
+fn from_a_sender(senders: &[Sender], from: Option<&str>) -> bool {
+    from.is_some_and(|from| senders.iter().any(|sender| sender.matches(from)))
+}
+
+/// `17-Jul-1996 02:44:25 -0700`, or ` 7-Jul-1996 ..` with a space before a one-digit day.
+fn internal_date(date: &str) -> Option<Timestamp> {
+    strtime::parse("%d-%b-%Y %H:%M:%S %z", date.trim())
+        .ok()?
+        .to_timestamp()
+        .ok()
+}
+
+/// Each candidate's size, `INTERNALDATE` and `From`, without its body. A reply for a UID we
+/// didn't ask for is ignored.
+async fn prefetch<S>(
+    session: &mut Session<S>,
+    candidates: &BTreeSet<u32>,
+    account: &ImapAccount,
+) -> Result<BTreeMap<u32, Header>, SyncError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + fmt::Debug + Send,
+{
+    let mut headers = BTreeMap::new();
+    if candidates.is_empty() {
+        return Ok(headers);
+    }
+    let uids: Vec<String> = candidates.iter().map(u32::to_string).collect();
+    let fetch = format!(
+        "UID FETCH {} (UID RFC822.SIZE INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM)])",
+        uids.join(",")
+    );
+    command(session, &fetch, account, |response| {
+        if let Some((uid, attributes)) = fetched(response)
+            && candidates.contains(&uid)
+        {
+            headers.insert(uid, Header::parse(attributes));
+        }
+    })
+    .await?;
+    Ok(headers)
+}
+
+/// Downloads message `uid`, at most a byte over `max_message_size`, and hands it to the routes.
+/// Returns the bytes downloaded.
+async fn hand_over<S>(
+    imap: &Imap<'_>,
+    session: &mut Session<S>,
+    uid: u32,
+    deliver_to: &str,
+    synced: &mut Synced,
+) -> Result<usize, SyncError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + fmt::Debug + Send,
+{
+    // The partial fetch is a second size check, after `RFC822.SIZE`.
+    let partial = imap
+        .max_message_size
+        .saturating_add(1)
+        .min(u32::MAX as usize);
+    let mut body = None;
+    command(
+        session,
+        &format!("UID FETCH {uid} BODY.PEEK[]<0.{partial}>"),
+        imap.account,
+        |response| {
+            if let Some((fetched, attributes)) = fetched(response)
+                && fetched == uid
+                && let Some(data) = attributes.iter().find_map(|attribute| match attribute {
+                    AttributeValue::BodySection {
+                        section: None,
+                        data: Some(data),
+                        ..
+                    } => Some(data),
+                    _ => None,
+                })
+            {
+                body = Some(data.to_vec());
+            }
+        },
+    )
+    .await?;
+
+    // Without a body, it was expunged since the search.
+    let Some(body) = body else { return Ok(0) };
+    let bytes = body.len();
+    let skip = |reason| Skipped { uid, reason };
+    if bytes > imap.max_message_size {
+        synced.skipped.push(skip(SkipReason::TooLarge));
+        return Ok(bytes);
+    }
+    let Some(mut email) = InboundEmail::from_mime(body) else {
+        synced.skipped.push(skip(SkipReason::NotMime));
+        return Ok(bytes);
+    };
+    // The routes see this `From`, so it must be a sender's too, whatever the server said in the
+    // header prefetch.
+    if !from_a_sender(&imap.senders, email.from.as_ref().map(|from| &*from.email)) {
+        return Ok(bytes);
+    }
+
+    email.recipients = vec![deliver_to.to_owned()];
+    laravel_mailbox::receive(email.with_fetched_from(&imap.account.username))
+        .await
+        .map_err(SyncError::Handler)?;
+    synced.delivered += 1;
+    Ok(bytes)
+}
+
+/// A `FETCH` response's UID and attributes. One without a UID, such as a flag change the server
+/// reports on its own, gives `None`.
+fn fetched<'a>(response: &'a Response<'_>) -> Option<(u32, &'a [AttributeValue<'a>])> {
+    let Response::Fetch(_, attributes) = response else {
+        return None;
+    };
+    attributes.iter().find_map(|attribute| match attribute {
+        AttributeValue::Uid(uid) => Some((*uid, attributes.as_slice())),
+        _ => None,
+    })
+}
+
+/// Sends `command`, hands each untagged response to `each`, and fails unless the tagged reply
+/// is `OK`. async-imap's `uid_search` and `uid_fetch` drop that reply, so a `NO [LIMIT]` would
+/// read as no messages, and the cursor would move past mail.
+async fn command<S>(
+    session: &mut Session<S>,
+    command: &str,
+    account: &ImapAccount,
+    mut each: impl FnMut(&Response<'_>),
+) -> Result<(), SyncError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + fmt::Debug + Send,
+{
+    let tag = session
+        .run_command(command)
+        .await
+        .map_err(|error| SyncError::imap(error, account))?;
+    loop {
+        let response = session
+            .read_response()
+            .await
+            .map_err(|error| SyncError::io(error, account))?
+            .ok_or_else(|| SyncError::imap(Error::ConnectionLost, account))?;
+        match response.parsed() {
+            Response::Done {
+                tag: done,
+                status,
+                outcome,
+            } if *done == tag => {
+                // async-imap's own format, which `SyncError::imap` reads the RFC 5530 code from.
+                let text = format!("code: {:?}, info: {:?}", outcome.code, outcome.information);
+                return match status {
+                    Status::Ok => Ok(()),
+                    Status::No => Err(SyncError::imap(Error::No(text), account)),
+                    _ => Err(SyncError::imap(Error::Bad(text), account)),
+                };
+            }
+            response => each(response),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use laravel::container::Inject;
+    use laravel::testing::prelude::*;
+    use laravel::time::Timestamp;
+    use laravel_mailbox::{InboundEmail, Mailbox, MailboxServiceProvider, Params};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, duplex};
+
+    use super::{internal_date, run};
+    use crate::connection::Folder;
+    use crate::{Cursor, Imap, ImapAccount, SkipReason, Skipped, SyncError, Synced};
+
+    /// What the family's handler got: the slug its route matched, and the email.
+    #[derive(Default)]
+    struct Inbox(Mutex<Vec<(String, InboundEmail)>>);
+
+    fn create() -> Application {
+        Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_providers(|providers| {
+                providers.add(MailboxServiceProvider::new(mailboxes));
+            })
+            .with_services(|app| {
+                app.instance(Inbox::default());
+            })
+            .create()
+    }
+
+    fn mailboxes(mailbox: &mut Mailbox) {
+        mailbox.to("{slug}@family.test", family);
+    }
+
+    async fn family(
+        email: InboundEmail,
+        Params(slug): Params<String>,
+        inbox: Inject<Inbox>,
+    ) -> laravel::Result<()> {
+        if email.subject.as_deref() == Some("Fails") {
+            return Err(laravel::Error::msg("The handler failed."));
+        }
+        inbox.0.lock().unwrap().push((slug, email));
+        Ok(())
+    }
+
+    /// The subjects the handler got, in order.
+    async fn delivered(app: &Application) -> Vec<String> {
+        let inbox = app.resolve::<Inbox>().await;
+        let inbox = inbox.0.lock().unwrap();
+        inbox
+            .iter()
+            .map(|(_, email)| email.subject.clone().unwrap_or_default())
+            .collect()
+    }
+
+    /// A message in the fake server's folder.
+    struct Message {
+        uid: u32,
+        from: &'static str,
+        /// Its `INTERNALDATE`.
+        received: &'static str,
+        subject: &'static str,
+        /// Extra bytes of body.
+        padding: usize,
+        /// The `RFC822.SIZE` the server reports, when it lies.
+        reported_size: Option<usize>,
+    }
+
+    fn message(uid: u32, from: &'static str, received: &'static str) -> Message {
+        Message {
+            uid,
+            from,
+            received,
+            subject: "",
+            padding: 0,
+            reported_size: None,
+        }
+    }
+
+    impl Message {
+        fn subject(self, subject: &'static str) -> Self {
+            Self { subject, ..self }
+        }
+
+        fn padding(self, padding: usize) -> Self {
+            Self { padding, ..self }
+        }
+
+        fn raw(&self) -> String {
+            format!(
+                "From: {}\r\nTo: sam@icloud.example\r\nSubject: {}\r\nMessage-ID: <{}@test>\r\n\r\nHello{}\r\n",
+                self.from,
+                self.subject,
+                self.uid,
+                "x".repeat(self.padding)
+            )
+        }
+
+        /// Its reply to a `UID FETCH` of `items`.
+        fn fetch(&self, items: &str) -> String {
+            let raw = self.raw();
+            match items.strip_prefix("BODY.PEEK[]<0.") {
+                Some(partial) => {
+                    let partial: usize = partial.trim_end_matches('>').parse().unwrap();
+                    let body = &raw[..raw.len().min(partial)];
+                    let n = body.len();
+                    format!(
+                        "* {0} FETCH (UID {0} BODY[]<0> {{{n}}}\r\n{body})\r\n",
+                        self.uid
+                    )
+                }
+                None => {
+                    let header = format!("From: {}\r\n\r\n", self.from);
+                    format!(
+                        "* {0} FETCH (UID {0} RFC822.SIZE {1} INTERNALDATE \"{2}\" \
+                         BODY[HEADER.FIELDS (FROM)] {{{3}}}\r\n{header})\r\n",
+                        self.uid,
+                        self.reported_size.unwrap_or(raw.len()),
+                        self.received,
+                        header.len()
+                    )
+                }
+            }
+        }
+    }
+
+    /// The untagged replies of a server with `messages` to `command`. It searches `FROM` by
+    /// substring, as IMAP does, ignores `SINCE`, and `UID n:*` always includes the last message.
+    fn untagged(messages: &[Message], command: &str) -> String {
+        if let Some(search) = command.strip_prefix("UID SEARCH UID ") {
+            let from: u32 = search.split(':').next().unwrap().parse().unwrap();
+            let senders: Vec<&str> = search.split('"').skip(1).step_by(2).collect();
+            let last = messages.last().map(|message| message.uid);
+            let found: Vec<String> = messages
+                .iter()
+                .filter(|message| message.uid >= from || Some(message.uid) == last)
+                .filter(|message| {
+                    let header = message.from.to_ascii_lowercase();
+                    senders.iter().any(|sender| header.contains(sender))
+                })
+                .map(|message| message.uid.to_string())
+                .collect();
+            return format!("* SEARCH {}\r\n", found.join(" "));
+        }
+        if let Some(fetch) = command.strip_prefix("UID FETCH ") {
+            let (set, items) = fetch.split_once(' ').unwrap();
+            let uids: Vec<u32> = set.split(',').map(|uid| uid.parse().unwrap()).collect();
+            return messages
+                .iter()
+                .filter(|message| uids.contains(&message.uid))
+                .map(|message| message.fetch(items))
+                .collect();
+        }
+        String::new()
+    }
+
+    async fn serve(
+        stream: DuplexStream,
+        messages: Vec<Message>,
+        tamper: fn(&str, &str, String) -> String,
+    ) -> Vec<String> {
+        let (read, mut write) = tokio::io::split(stream);
+        let mut lines = BufReader::new(read).lines();
+        let mut commands = Vec::new();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let (tag, command) = line.split_once(' ').unwrap();
+            let reply = format!("{}{tag} OK Done\r\n", untagged(&messages, command));
+            let _ = write
+                .write_all(tamper(tag, command, reply).as_bytes())
+                .await;
+            commands.push(command.to_owned());
+        }
+        commands
+    }
+
+    fn honest(_: &str, _: &str, reply: String) -> String {
+        reply
+    }
+
+    /// Runs `imap`'s sync on a server with `messages` in `folder`, delivering to
+    /// `smith@family.test`. Returns the result and the commands after `LOGIN`.
+    async fn sync(
+        imap: &Imap<'_>,
+        cursor: &mut Cursor,
+        folder: Folder,
+        messages: Vec<Message>,
+        tamper: fn(&str, &str, String) -> String,
+    ) -> (Result<Synced, SyncError>, Vec<String>) {
+        let (client, server) = duplex(64 * 1024);
+        let server = tokio::spawn(serve(server, messages, tamper));
+        let mut session = async_imap::Client::new(client)
+            .login("sam", "app-password")
+            .await
+            .map_err(|(error, _)| error)
+            .unwrap();
+
+        let result = run(imap, &mut session, &folder, "smith@family.test", cursor).await;
+        drop(session);
+        let mut commands = server.await.unwrap();
+        commands.remove(0);
+        (result, commands)
+    }
+
+    fn time(time: &str) -> Timestamp {
+        time.parse().unwrap()
+    }
+
+    fn account() -> ImapAccount {
+        ImapAccount::new("imap.example.com", "sam", "app-password")
+    }
+
+    /// Connected on 1 December, last checked on the 10th, at UID 3.
+    fn cursor() -> Cursor {
+        Cursor {
+            folder: "INBOX".into(),
+            uid_validity: 1,
+            next_uid: 3,
+            since: time("2026-12-01T00:00:00Z"),
+            checked_at: time("2026-12-10T12:00:00Z"),
+        }
+    }
+
+    fn folder(uid_next: u32) -> Folder {
+        Folder {
+            uid_validity: 1,
+            uid_next,
+        }
+    }
+
+    const NEW: &str = "11-Dec-2026 09:00:00 +0000";
+
+    #[laravel::test(app = create)]
+    async fn hands_over_new_mail_from_the_senders_only(app: Application) {
+        let account = account();
+        let imap = Imap::new(&account).from(["westfield.sch.uk", "coach@club.org"]);
+        let mut cursor = cursor();
+        let messages = vec![
+            message(2, "head@westfield.sch.uk", NEW).subject("before the cursor"),
+            message(3, "Head <head@westfield.sch.uk>", NEW).subject("head"),
+            message(4, "evil@evil-westfield.sch.uk.example", NEW),
+            message(5, "\"westfield.sch.uk\" <evil@evil.example>", NEW),
+            message(6, "office@mail.westfield.sch.uk", NEW).subject("office"),
+            message(7, "head@westfield.sch.uk", "20-Nov-2026 09:00:00 +0000"),
+            message(8, "Coach@Club.org", NEW).subject("coach"),
+            message(9, "other@unrelated.example", NEW),
+        ];
+
+        let (result, commands) = sync(&imap, &mut cursor, folder(10), messages, honest).await;
+
+        let synced = result.unwrap();
+        assert_eq!((synced.delivered, synced.more), (3, false));
+        assert!(synced.skipped.is_empty());
+        assert_eq!(delivered(&app).await, ["head", "office", "coach"]);
+        let inbox = app.resolve::<Inbox>().await;
+        for (slug, email) in inbox.0.lock().unwrap().iter() {
+            assert_eq!(slug, "smith");
+            assert_eq!(email.recipients, ["smith@family.test"]);
+            assert_eq!(email.fetched_from(), Some("sam"));
+        }
+        assert_eq!(
+            commands,
+            [
+                r#"UID SEARCH UID 3:* SINCE 30-Nov-2026 OR FROM "westfield.sch.uk" FROM "coach@club.org""#,
+                "UID FETCH 3,4,5,6,7,8 (UID RFC822.SIZE INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM)])",
+                "UID FETCH 3 BODY.PEEK[]<0.26214401>",
+                "UID FETCH 6 BODY.PEEK[]<0.26214401>",
+                "UID FETCH 8 BODY.PEEK[]<0.26214401>",
+            ]
+        );
+        assert_eq!((cursor.uid_validity, cursor.next_uid), (1, 10));
+        assert!(cursor.checked_at > time("2026-12-10T12:00:00Z"));
+    }
+
+    #[laravel::test(app = create)]
+    async fn the_last_message_that_n_star_matches_isnt_new(app: Application) {
+        let account = account();
+        let imap = Imap::new(&account).from(["westfield.sch.uk"]);
+        let mut cursor = Cursor {
+            next_uid: 5,
+            ..cursor()
+        };
+        let messages = vec![message(4, "head@westfield.sch.uk", NEW)];
+
+        let (result, commands) = sync(&imap, &mut cursor, folder(5), messages, honest).await;
+
+        assert_eq!(result.unwrap().delivered, 0);
+        assert_eq!(commands.len(), 1, "{commands:?}");
+        assert!(delivered(&app).await.is_empty());
+        assert_eq!(cursor.next_uid, 5);
+    }
+
+    #[laravel::test(app = create)]
+    async fn leaves_the_rest_past_max_messages_for_the_next_run(app: Application) {
+        let account = account();
+        let imap = Imap::new(&account)
+            .from(["westfield.sch.uk"])
+            .max_messages(2);
+        let mut cursor = cursor();
+        let messages = || {
+            vec![
+                message(3, "head@westfield.sch.uk", NEW).subject("3"),
+                message(4, "head@westfield.sch.uk", NEW).subject("4"),
+                message(5, "head@westfield.sch.uk", NEW).subject("5"),
+            ]
+        };
+
+        let (result, _) = sync(&imap, &mut cursor, folder(6), messages(), honest).await;
+
+        let synced = result.unwrap();
+        assert_eq!((synced.delivered, synced.more), (2, true));
+        assert_eq!(cursor.next_uid, 5);
+        assert_eq!(cursor.checked_at, time("2026-12-10T12:00:00Z"));
+
+        let (result, commands) = sync(&imap, &mut cursor, folder(6), messages(), honest).await;
+
+        let synced = result.unwrap();
+        assert_eq!((synced.delivered, synced.more), (1, false));
+        assert!(
+            commands[0].starts_with("UID SEARCH UID 5:*"),
+            "{commands:?}"
+        );
+        assert_eq!(delivered(&app).await, ["3", "4", "5"]);
+        assert_eq!(cursor.next_uid, 6);
+    }
+
+    #[laravel::test(app = create)]
+    async fn skips_a_message_over_max_message_size_without_downloading_it(app: Application) {
+        let account = account();
+        let imap = Imap::new(&account)
+            .from(["westfield.sch.uk"])
+            .max_message_size(300);
+        let mut cursor = cursor();
+        let messages = vec![
+            message(3, "head@westfield.sch.uk", NEW).padding(1000),
+            Message {
+                reported_size: Some(100),
+                ..message(4, "head@westfield.sch.uk", NEW).padding(1000)
+            },
+            message(5, "head@westfield.sch.uk", NEW).subject("small"),
+        ];
+
+        let (result, commands) = sync(&imap, &mut cursor, folder(6), messages, honest).await;
+
+        let synced = result.unwrap();
+        let too_large = |uid| Skipped {
+            uid,
+            reason: SkipReason::TooLarge,
+        };
+        assert_eq!(synced.skipped, [too_large(3), too_large(4)]);
+        assert_eq!(delivered(&app).await, ["small"]);
+        // The body of 3 is never asked for. 4 lied about its size, and the partial fetch stopped
+        // a byte past the limit.
+        assert_eq!(
+            &commands[2..],
+            [
+                "UID FETCH 4 BODY.PEEK[]<0.301>",
+                "UID FETCH 5 BODY.PEEK[]<0.301>"
+            ]
+        );
+        assert_eq!(cursor.next_uid, 6);
+    }
+
+    #[laravel::test(app = create)]
+    async fn stops_at_max_bytes_and_leaves_the_rest(app: Application) {
+        let account = account();
+        let imap = Imap::new(&account)
+            .from(["westfield.sch.uk"])
+            .max_bytes(500);
+        let mut cursor = cursor();
+        let messages = vec![
+            message(3, "head@westfield.sch.uk", NEW)
+                .padding(300)
+                .subject("3"),
+            message(4, "head@westfield.sch.uk", NEW)
+                .padding(300)
+                .subject("4"),
+        ];
+
+        let (result, _) = sync(&imap, &mut cursor, folder(5), messages, honest).await;
+
+        let synced = result.unwrap();
+        assert_eq!((synced.delivered, synced.more), (1, true));
+        assert_eq!(delivered(&app).await, ["3"]);
+        assert_eq!(cursor.next_uid, 4);
+    }
+
+    #[laravel::test(app = create)]
+    async fn a_body_that_isnt_mime_is_skipped(app: Application) {
+        let account = account();
+        let imap = Imap::new(&account).from(["westfield.sch.uk"]);
+        let mut cursor = cursor();
+        let messages = vec![message(3, "head@westfield.sch.uk", NEW)];
+
+        let (result, _) = sync(
+            &imap,
+            &mut cursor,
+            folder(4),
+            messages,
+            |tag, command, reply| {
+                if command.contains("BODY.PEEK[]") {
+                    format!(
+                        "* 3 FETCH (UID 3 BODY[]<0> {{13}}\r\nnot a message)\r\n{tag} OK Done\r\n"
+                    )
+                } else {
+                    reply
+                }
+            },
+        )
+        .await;
+
+        let synced = result.unwrap();
+        let not_mime = Skipped {
+            uid: 3,
+            reason: SkipReason::NotMime,
+        };
+        assert_eq!(synced.skipped, [not_mime]);
+        assert!(delivered(&app).await.is_empty());
+        assert_eq!(cursor.next_uid, 4);
+    }
+
+    #[laravel::test(app = create)]
+    async fn a_handler_error_leaves_the_cursor_before_that_message(app: Application) {
+        let account = account();
+        let imap = Imap::new(&account).from(["westfield.sch.uk"]);
+        let mut cursor = cursor();
+        let messages = || {
+            vec![
+                message(3, "head@westfield.sch.uk", NEW).subject("first"),
+                message(4, "head@westfield.sch.uk", NEW).subject("Fails"),
+                message(5, "head@westfield.sch.uk", NEW).subject("third"),
+            ]
+        };
+
+        let (result, _) = sync(&imap, &mut cursor, folder(6), messages(), honest).await;
+
+        assert!(matches!(result, Err(SyncError::Handler(_))), "{result:?}");
+        assert_eq!(delivered(&app).await, ["first"]);
+        assert_eq!(cursor.next_uid, 4);
+
+        let (result, commands) = sync(&imap, &mut cursor, folder(6), messages(), honest).await;
+
+        assert!(matches!(result, Err(SyncError::Handler(_))), "{result:?}");
+        assert!(
+            commands[0].starts_with("UID SEARCH UID 4:*"),
+            "{commands:?}"
+        );
+        assert_eq!(
+            commands.last().unwrap(),
+            "UID FETCH 4 BODY.PEEK[]<0.26214401>"
+        );
+        assert_eq!(cursor.next_uid, 4);
+    }
+
+    #[laravel::test(app = create)]
+    async fn a_no_to_the_search_fails_the_run_and_keeps_the_cursor(app: Application) {
+        let account = account();
+        let imap = Imap::new(&account).from(["westfield.sch.uk"]);
+        let mut cursor = cursor();
+        let messages = vec![message(3, "head@westfield.sch.uk", NEW)];
+
+        let (result, commands) = sync(
+            &imap,
+            &mut cursor,
+            folder(4),
+            messages,
+            |tag, command, reply| {
+                if command.starts_with("UID SEARCH") {
+                    format!("{tag} NO [LIMIT] Too many searches\r\n")
+                } else {
+                    reply
+                }
+            },
+        )
+        .await;
+
+        assert!(
+            matches!(result, Err(SyncError::RateLimited(_))),
+            "{result:?}"
+        );
+        assert_eq!(commands.len(), 1);
+        assert!(delivered(&app).await.is_empty());
+        assert_eq!(cursor, self::cursor());
+    }
+
+    #[laravel::test(app = create)]
+    async fn a_rebuilt_folder_is_searched_again_from_a_day_before_the_last_run(app: Application) {
+        let account = account();
+        let imap = Imap::new(&account).from(["westfield.sch.uk"]);
+        let mut cursor = Cursor {
+            next_uid: 5000,
+            ..cursor()
+        };
+        let rebuilt = Folder {
+            uid_validity: 2,
+            uid_next: 4,
+        };
+        let messages = vec![
+            message(1, "head@westfield.sch.uk", "05-Dec-2026 09:00:00 +0000").subject("old"),
+            message(2, "head@westfield.sch.uk", "09-Dec-2026 13:00:00 +0000").subject("overlap"),
+            message(3, "head@westfield.sch.uk", NEW).subject("new"),
+        ];
+
+        let (result, commands) = sync(&imap, &mut cursor, rebuilt, messages, honest).await;
+
+        assert_eq!(result.unwrap().delivered, 2);
+        assert_eq!(delivered(&app).await, ["overlap", "new"]);
+        // A day before `checked_at` is 9 December, and `SINCE` starts a day earlier still.
+        assert_eq!(
+            commands[0],
+            r#"UID SEARCH UID 1:* SINCE 8-Dec-2026 FROM "westfield.sch.uk""#
+        );
+        assert_eq!((cursor.uid_validity, cursor.next_uid), (2, 4));
+    }
+
+    #[laravel::test(app = create)]
+    async fn ignores_uids_it_didnt_ask_for(app: Application) {
+        let account = account();
+        let imap = Imap::new(&account).from(["westfield.sch.uk"]);
+        let mut cursor = cursor();
+        let messages = vec![message(3, "head@westfield.sch.uk", NEW).subject("asked")];
+
+        let (result, commands) = sync(
+            &imap,
+            &mut cursor,
+            folder(4),
+            messages,
+            |_, command, reply| {
+                let extra = message(9, "head@westfield.sch.uk", NEW).subject("not asked");
+                if command.starts_with("UID SEARCH") {
+                    // Below the cursor, and past `UIDNEXT`.
+                    reply.replace("* SEARCH 3", "* SEARCH 1 3 99")
+                } else if command.contains("HEADER.FIELDS") {
+                    format!("{}{reply}", extra.fetch("(UID RFC822.SIZE"))
+                } else if command.contains("BODY.PEEK[]") {
+                    format!("{}{reply}", extra.fetch("BODY.PEEK[]<0.1000>"))
+                } else {
+                    reply
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(result.unwrap().delivered, 1);
+        assert_eq!(delivered(&app).await, ["asked"]);
+        assert_eq!(
+            commands[1],
+            "UID FETCH 3 (UID RFC822.SIZE INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM)])"
+        );
+        assert_eq!(cursor.next_uid, 4);
+    }
+
+    #[laravel::test(app = create)]
+    async fn a_body_from_another_sender_than_its_header_isnt_handed_over(app: Application) {
+        let account = account();
+        let imap = Imap::new(&account).from(["westfield.sch.uk"]);
+        let mut cursor = cursor();
+        let messages = vec![message(3, "head@westfield.sch.uk", NEW)];
+
+        let (result, _) = sync(
+            &imap,
+            &mut cursor,
+            folder(4),
+            messages,
+            |tag, command, reply| {
+                if command.contains("BODY.PEEK[]") {
+                    let body = "From: evil@evil.example\r\nSubject: Hi\r\n\r\nHi\r\n";
+                    let n = body.len();
+                    format!("* 3 FETCH (UID 3 BODY[]<0> {{{n}}}\r\n{body})\r\n{tag} OK Done\r\n")
+                } else {
+                    reply
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(result.unwrap().delivered, 0);
+        assert!(delivered(&app).await.is_empty());
+        assert_eq!(cursor.next_uid, 4);
+    }
+
+    #[tokio::test]
+    async fn refuses_before_connecting_without_deliver_to_or_with_another_folders_cursor() {
+        let account = account();
+        let mut cursor = cursor();
+
+        let missing = Imap::new(&account).from(["westfield.sch.uk"]);
+        let other_folder = Imap::new(&account)
+            .from(["westfield.sch.uk"])
+            .deliver_to("smith@family.test")
+            .folder("Archive");
+        let bad_sender = Imap::new(&account)
+            .from(["\"Head\" <head@westfield.sch.uk>"])
+            .deliver_to("smith@family.test");
+
+        for imap in [missing, other_folder, bad_sender] {
+            let result = imap.sync(&mut cursor).await;
+            assert!(matches!(result, Err(SyncError::Config(_))), "{result:?}");
+        }
+        assert_eq!(cursor, self::cursor());
+    }
+
+    #[test]
+    fn reads_internal_dates() {
+        assert_eq!(
+            internal_date("17-Jul-1996 02:44:25 -0700"),
+            Some(time("1996-07-17T09:44:25Z"))
+        );
+        assert_eq!(
+            internal_date(" 7-Jul-1996 02:44:25 +0000"),
+            Some(time("1996-07-07T02:44:25Z"))
+        );
+        assert_eq!(internal_date("yesterday"), None);
+    }
+}

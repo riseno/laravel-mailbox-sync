@@ -18,6 +18,7 @@ mod cursor;
 mod error;
 mod imap;
 mod sender;
+mod sync;
 mod synced;
 
 pub use account::ImapAccount;
