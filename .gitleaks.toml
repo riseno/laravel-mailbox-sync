@@ -1,0 +1,7 @@
+# The default rules, without the throwaway keys that only the test suite's TLS servers use.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Test-only keys under tests/fixtures, named test-only-*"
+paths = ['''^tests/fixtures/test-only-[^/]+$''']
