@@ -88,6 +88,12 @@ async fn a_host_on_loopback_is_refused_unless_private_networks_are_allowed() {
 
         assert!(matches!(error, SyncError::Refused(_)), "{host}: {error:?}");
         assert!(error.is_permanent());
+        // An app may show the error to the user who typed the host, so it doesn't say where an
+        // internal name points.
+        if host == "localhost" {
+            assert!(!error.to_string().contains("127.0.0.1"), "{error}");
+            assert!(!error.to_string().contains("::1"), "{error}");
+        }
     }
     assert_eq!(server.connections(), 0);
 }

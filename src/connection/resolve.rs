@@ -25,13 +25,14 @@ pub(super) async fn resolve(
         .copied()
         .filter(|address| allow_private || is_public(address.ip()))
         .collect();
-    match found.first() {
-        Some(refused) if allowed.is_empty() => Err(SyncError::Refused(format!(
-            "`{host}` resolves to {}, which isn't a public address.",
-            refused.ip()
-        ))),
-        _ => Ok(allowed),
+    // Not the address: an app may show the error to whoever typed the host, and it would say
+    // where an internal name points.
+    if allowed.is_empty() && !found.is_empty() {
+        return Err(SyncError::Refused(format!(
+            "`{host}` resolves to a private or reserved address."
+        )));
     }
+    Ok(allowed)
 }
 
 /// Whether `ip` is on the public internet. IPv6 has to be global unicast (`2000::/3`), outside
