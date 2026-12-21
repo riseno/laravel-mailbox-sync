@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- `FolderMissing`, `RateLimited` and `Misbehaved` render as a `422` with their message when a request returns them with `?`, as the other errors about the user's mailbox do, so an app can say that the provider is limiting the account or that the port isn't IMAP. Only `Handler` and `Config`, the app's own, are still a `500`. `RateLimited` is a `422`, not a `429`: a client that retries a `429` would only log in again.
+- `SyncError::code()`: a name for each kind that doesn't change, such as `rate_limited`, for an app's JSON body.
+- `Misbehaved`'s message is now "The server isn't an IMAP server, or it answered unexpectedly: ...".
+
+### Upgrading
+
+- laravel-rust doesn't report a `422`, so a job or request that returns one of these three with `?` no longer logs it as an error or sends it to your error tracker. Log it yourself if you want it there. `is_permanent` hasn't changed, so pausing and backing off work as before.
+
 ## 0.1.2
 
 Released on 2026-12-21. Accepts laravel-mailbox 0.4.

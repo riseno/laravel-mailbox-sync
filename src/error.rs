@@ -7,8 +7,10 @@ use crate::ImapAccount;
 /// Why a run stopped. [`is_permanent`](Self::is_permanent) says whether to pause the mailbox
 /// until the user changes something, or to try again later.
 ///
-/// Returned with `?` from a request, the errors the user can fix, such as a wrong password or a
-/// host that can't be reached, render as a `422` with their message, and the rest as a `500`.
+/// Returned with `?` from a request, the errors about the user's mailbox, such as a wrong password
+/// or a host that can't be reached, render as a `422` with their message, and `Handler` and
+/// `Config`, which are the app's, as a `500`. [`code`](Self::code) names the kind, for an app's
+/// JSON body.
 ///
 /// Server text in an error is cut to 200 characters, with the username and password replaced by
 /// `[redacted]`: a hostile server knows the password, since it was sent to it, and could echo it
@@ -27,6 +29,7 @@ pub enum SyncError {
     #[status(422)]
     Refused(String),
     /// The folder doesn't exist.
+    #[status(422)]
     FolderMissing(String),
     /// What the user gave can't work: a string in `from` that isn't a [`Sender`](crate::Sender),
     /// a host that isn't a host name, a line break in the username or password, or a server that
@@ -38,9 +41,13 @@ pub enum SyncError {
     #[status(422)]
     Unreachable(String),
     /// The server is limiting the account (RFC 5530's `LIMIT`, `UNAVAILABLE` or `INUSE`). Back
-    /// off for longer.
+    /// off for longer. A `422`, not a `429`: the server limits the user's account, not the
+    /// client's requests to the app, so retrying the request at once would only be another login.
+    #[status(422)]
     RateLimited(String),
-    /// The server sent more than the limits allow, or a response that doesn't parse. Back off.
+    /// The server sent more than the limits allow, or a response that doesn't parse, as a server
+    /// that isn't IMAP on that port does. Back off.
+    #[status(422)]
     Misbehaved(String),
     /// The mailbox handler returned an error. The cursor stays before that message, and the next
     /// run hands it over again, until [`tries`](crate::Imap::tries) runs have failed on it. A
@@ -66,6 +73,23 @@ impl SyncError {
                 | Self::FolderMissing(_)
                 | Self::Invalid(_)
         )
+    }
+
+    /// The variant's name in snake case, such as `rate_limited`, for an app to match on. These
+    /// names don't change.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::AuthFailed(_) => "auth_failed",
+            Self::Tls(_) => "tls",
+            Self::Refused(_) => "refused",
+            Self::FolderMissing(_) => "folder_missing",
+            Self::Invalid(_) => "invalid",
+            Self::Unreachable(_) => "unreachable",
+            Self::RateLimited(_) => "rate_limited",
+            Self::Misbehaved(_) => "misbehaved",
+            Self::Handler(_) => "handler",
+            Self::Config(_) => "config",
+        }
     }
 
     /// async-imap's error, with the server's text redacted. A `NO` is mapped by its RFC 5530
@@ -134,7 +158,10 @@ impl fmt::Display for SyncError {
             Self::FolderMissing(text) => ("The folder doesn't exist", text),
             Self::Unreachable(text) => ("The IMAP server can't be reached", text),
             Self::RateLimited(text) => ("The IMAP server is limiting the account", text),
-            Self::Misbehaved(text) => ("The IMAP server misbehaved", text),
+            Self::Misbehaved(text) => (
+                "The server isn't an IMAP server, or it answered unexpectedly",
+                text,
+            ),
             Self::Refused(text) | Self::Invalid(text) | Self::Config(text) => {
                 return f.write_str(text);
             }
@@ -353,28 +380,63 @@ mod tests {
     }
 
     #[laravel::test(app = app)]
-    async fn what_the_user_can_fix_renders_as_a_422_with_its_message() {
-        let text = || "[AUTHENTICATIONFAILED] No".to_owned();
-        for error in [
-            SyncError::AuthFailed(text()),
-            SyncError::Tls(text()),
-            SyncError::Refused(text()),
-            SyncError::Invalid(text()),
-            SyncError::Unreachable(text()),
+    async fn errors_about_the_mailbox_render_as_a_422_with_their_message_and_code() {
+        let text = || "Text from the server".to_owned();
+        for (error, code, message) in [
+            (
+                SyncError::AuthFailed(text()),
+                "auth_failed",
+                "The IMAP server refused the login: Text from the server",
+            ),
+            (
+                SyncError::Tls(text()),
+                "tls",
+                "The IMAP server's TLS failed: Text from the server",
+            ),
+            (
+                SyncError::Refused(text()),
+                "refused",
+                "Text from the server",
+            ),
+            (
+                SyncError::Invalid(text()),
+                "invalid",
+                "Text from the server",
+            ),
+            (
+                SyncError::Unreachable(text()),
+                "unreachable",
+                "The IMAP server can't be reached: Text from the server",
+            ),
+            (
+                SyncError::FolderMissing(text()),
+                "folder_missing",
+                "The folder doesn't exist: Text from the server",
+            ),
+            (
+                SyncError::RateLimited(text()),
+                "rate_limited",
+                "The IMAP server is limiting the account: Text from the server",
+            ),
+            (
+                SyncError::Misbehaved(text()),
+                "misbehaved",
+                "The server isn't an IMAP server, or it answered unexpectedly: Text from the server",
+            ),
         ] {
-            let message = error.to_string();
+            assert_eq!(error.code(), code);
+            assert_eq!(error.to_string(), message);
             let error = laravel::Error::from(error);
 
-            assert_eq!(error.status(), 422, "{message}");
+            assert_eq!(error.status(), 422, "{code}");
             assert_eq!(laravel::errors::public_message(&error), message);
         }
-        for error in [
-            SyncError::Misbehaved(text()),
-            SyncError::RateLimited(text()),
-            SyncError::FolderMissing(text()),
-            SyncError::Config(text()),
+        for (error, code) in [
+            (SyncError::Handler(laravel::Error::msg("x")), "handler"),
+            (SyncError::Config(text()), "config"),
         ] {
-            assert_eq!(laravel::Error::from(error).status(), 500);
+            assert_eq!(error.code(), code);
+            assert_eq!(laravel::Error::from(error).status(), 500, "{code}");
         }
     }
 

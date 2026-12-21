@@ -106,20 +106,20 @@ The list has `*.sch.uk`, as English schools are `name.county.sch.uk`, so `westfi
 
 ## Errors
 
-`SyncError` is `Debug`, `Display` and `std::error::Error`, and `#[non_exhaustive]`. `.is_permanent() -> bool` is true for `AuthFailed`, `Tls`, `Refused`, `FolderMissing` and `Invalid`: they stay until the user changes something. It derives laravel-rust's `Status`, so returned with `?` from a request it renders with the status below: a `422` with its `Display` as the message, or a `500`, which Laravel logs and shows as "Server Error".
+`SyncError` is `Debug`, `Display` and `std::error::Error`, and `#[non_exhaustive]`. `.is_permanent() -> bool` is true for `AuthFailed`, `Tls`, `Refused`, `FolderMissing` and `Invalid`: they stay until the user changes something. It derives laravel-rust's `Status`, so returned with `?` from a request it renders with the status below: a `422` with its `Display` as the message, or a `500`, which Laravel logs and shows as "Server Error". Laravel doesn't report a `422`, from a request or a job. `RateLimited` is a `422`, not a `429`: the server limits the user's account, not the client's requests, and a client that retries a `429` at once would only log in again. `.code() -> &'static str` is the kind below, for an app's JSON body; the names don't change.
 
-| Variant | When | Permanent | Status |
-| --- | --- | --- | --- |
-| `AuthFailed(String)` | `NO` to `LOGIN` or `AUTHENTICATE`, with or without a code, or `AUTHENTICATIONFAILED`, `AUTHORIZATIONFAILED`, `EXPIRED`, `CONTACTADMIN` or `PRIVACYREQUIRED` | Yes | 422 |
-| `Tls(String)` | A certificate that doesn't verify, is for another name, or a failed or timed-out handshake | Yes | 422 |
-| `Refused(String)` | No address the host resolves to is allowed | Yes | 422 |
-| `FolderMissing(String)` | `NONEXISTENT`, or a `NO` with no code to `EXAMINE` | Yes | 500 |
-| `Invalid(String)` | A bad `from` string, a host that isn't a host name, a line break in the username, password or folder, or a server with `LOGINDISABLED` and no `AUTH=PLAIN` | Yes | 422 |
-| `Unreachable(String)` | DNS, connect or read timed out or failed, the connection dropped or closed with `BYE`, or the run took longer than its `timeout` | No | 422 |
-| `RateLimited(String)` | `LIMIT`, `UNAVAILABLE` or `INUSE` (RFC 5530), or a `BYE` carrying one | No | 500 |
-| `Misbehaved(String)` | `BAD`, a `NO` with no code to anything but `LOGIN`, a response over `max_message_size` plus 64 KiB, more than `max_bytes` plus 1 MiB in a run, a response sent in so many pieces that parsing it again and again would pass that too, a response that doesn't parse, a `PREAUTH` greeting, or a fetch reply without the `INTERNALDATE`, header or body it was asked for | No | 500 |
-| `Handler(laravel::Error)` | The route's handler returned an error other than `Defer` | No | 500 |
-| `Config(String)` | The app's setup, the same for every mailbox: trace logging is on, a `.trust` PEM that isn't one, the platform's verifier failed to load, no `deliver_to`, or another folder's cursor | No | 500 |
+| Variant | When | Permanent | Status | `code()` |
+| --- | --- | --- | --- | --- |
+| `AuthFailed(String)` | `NO` to `LOGIN` or `AUTHENTICATE`, with or without a code, or `AUTHENTICATIONFAILED`, `AUTHORIZATIONFAILED`, `EXPIRED`, `CONTACTADMIN` or `PRIVACYREQUIRED` | Yes | 422 | `auth_failed` |
+| `Tls(String)` | A certificate that doesn't verify, is for another name, or a failed or timed-out handshake | Yes | 422 | `tls` |
+| `Refused(String)` | No address the host resolves to is allowed | Yes | 422 | `refused` |
+| `FolderMissing(String)` | `NONEXISTENT`, or a `NO` with no code to `EXAMINE` | Yes | 422 | `folder_missing` |
+| `Invalid(String)` | A bad `from` string, a host that isn't a host name, a line break in the username, password or folder, or a server with `LOGINDISABLED` and no `AUTH=PLAIN` | Yes | 422 | `invalid` |
+| `Unreachable(String)` | DNS, connect or read timed out or failed, the connection dropped or closed with `BYE`, or the run took longer than its `timeout` | No | 422 | `unreachable` |
+| `RateLimited(String)` | `LIMIT`, `UNAVAILABLE` or `INUSE` (RFC 5530), or a `BYE` carrying one | No | 422 | `rate_limited` |
+| `Misbehaved(String)` | `BAD`, a `NO` with no code to anything but `LOGIN`, a response over `max_message_size` plus 64 KiB, more than `max_bytes` plus 1 MiB in a run, a response sent in so many pieces that parsing it again and again would pass that too, a response that doesn't parse, a `PREAUTH` greeting, or a fetch reply without the `INTERNALDATE`, header or body it was asked for | No | 422 | `misbehaved` |
+| `Handler(laravel::Error)` | The route's handler returned an error other than `Defer` | No | 500 | `handler` |
+| `Config(String)` | The app's setup, the same for every mailbox: trace logging is on, a `.trust` PEM that isn't one, the platform's verifier failed to load, no `deliver_to`, or another folder's cursor | No | 500 | `config` |
 
 `Display` is a sentence with the server's own text, such as `The IMAP server refused the login: [AUTHENTICATIONFAILED] Authentication failed.`, not async-imap's `Debug` of the response. The text in the string variants is the server's, with the password and then the username replaced by `[redacted]` as they are, as `LOGIN` quotes them, and `Debug`-escaped, whatever the case, control characters turned into spaces, and the result cut to 200 characters. Other encodings a hostile server could echo, such as the base64 of an `AUTHENTICATE PLAIN` line, aren't caught.
 

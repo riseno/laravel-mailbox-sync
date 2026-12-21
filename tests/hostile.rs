@@ -62,6 +62,27 @@ async fn a_deeply_nested_bodystructure_is_refused_without_overflowing_the_stack(
 }
 
 #[laravel::test(app = support::app)]
+async fn an_smtp_server_on_the_port_is_misbehaved_and_a_422() {
+    // SMTPS on 465 also speaks TLS from the first byte, so only its greeting tells it apart.
+    let smtp = Reply::Send("220 smtp.example.com ESMTP ready\r\n".into());
+    let server = Hostile::start(smtp, logged_in).await;
+    let account = server.account("localhost");
+
+    let error = support::imap(&account).start().await.unwrap_err();
+
+    assert!(matches!(error, SyncError::Misbehaved(_)), "{error:?}");
+    assert_eq!(error.code(), "misbehaved");
+    assert!(
+        error
+            .to_string()
+            .starts_with("The server isn't an IMAP server, or it answered unexpectedly"),
+        "{error}"
+    );
+    assert_eq!(laravel::Error::from(error).status(), 422);
+    assert!(server.commands().is_empty());
+}
+
+#[laravel::test(app = support::app)]
 async fn a_certificate_for_another_name_is_tls() {
     let server = Hostile::start(greeting(), logged_in).await;
     // The certificate names `localhost`, not 127.0.0.1.
