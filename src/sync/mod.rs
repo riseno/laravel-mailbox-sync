@@ -15,6 +15,7 @@ use async_imap::imap_proto::{
 use laravel::time::Timestamp;
 use laravel::time::fmt::strtime;
 use laravel_mailbox::InboundEmail;
+use mail_parser::{HeaderName, MessageParser};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::connection::Folder;
@@ -104,7 +105,7 @@ where
 struct Header {
     size: Option<u32>,
     received: Option<Timestamp>,
-    /// The first address in `From`.
+    /// The address in `From`, as [`sender`] reads it.
     from: Option<String>,
 }
 
@@ -119,11 +120,7 @@ impl Header {
                     section: Some(SectionPath::Full(MessageSection::Header)),
                     data: Some(fields),
                     ..
-                } => {
-                    header.from = InboundEmail::from_mime(fields.to_vec())
-                        .and_then(|email| email.from)
-                        .map(|from| from.email);
-                }
+                } => header.from = sender(fields),
                 _ => {}
             }
         }
@@ -142,6 +139,24 @@ impl Header {
 /// `evil-westfield.sch.uk.example` and for a display name, so the address is checked exactly.
 fn from_a_sender(senders: &[Sender], from: Option<&str>) -> bool {
     from.is_some_and(|from| senders.iter().any(|sender| sender.matches(from)))
+}
+
+/// The address of the one mailbox in the one `From` field of `message`, a whole message or its
+/// headers. Parsers disagree about a message with two `From` fields, or two addresses in one:
+/// mail-parser, and so the handler's `InboundEmail::from`, reads the last field and the first
+/// address, while a provider's DMARC check may read another, which the sender's own domain
+/// passes. So such a message isn't from anyone here, and nor is a group.
+fn sender(message: &[u8]) -> Option<String> {
+    let message = MessageParser::new().parse_headers(message)?;
+    if message.headers().all(HeaderName::From).count() != 1 {
+        return None;
+    }
+    let from = message.from()?;
+    let mut mailboxes = from.mailboxes();
+    match (mailboxes.next(), mailboxes.next()) {
+        (Some(mailbox), None) if !from.has_groups() => mailbox.address().map(str::to_owned),
+        _ => None,
+    }
 }
 
 /// `17-Jul-1996 02:44:25 -0700`, or ` 7-Jul-1996 ..` with a space before a one-digit day.
@@ -230,13 +245,14 @@ where
         synced.skipped.push(skip(SkipReason::TooLarge));
         return Ok(bytes);
     }
+    // The routes see this `From`, so it must be a sender's too, whatever the server said in the
+    // header prefetch.
+    let from = sender(&body);
     let Some(mut email) = InboundEmail::from_mime(body) else {
         synced.skipped.push(skip(SkipReason::NotMime));
         return Ok(bytes);
     };
-    // The routes see this `From`, so it must be a sender's too, whatever the server said in the
-    // header prefetch.
-    if !from_a_sender(&imap.senders, email.from.as_ref().map(|from| &*from.email)) {
+    if !from_a_sender(&imap.senders, from.as_deref()) {
         return Ok(bytes);
     }
 
@@ -880,6 +896,28 @@ mod tests {
         assert_eq!(result.unwrap().delivered, 0);
         assert!(delivered(&app).await.is_empty());
         assert_eq!(cursor.next_uid, 4);
+    }
+
+    #[laravel::test(app = create)]
+    async fn a_from_that_parsers_could_read_two_ways_isnt_a_sender(app: Application) {
+        // mail-parser reads the last of two `From` fields, and a provider's DMARC check may read
+        // the first, which the sender's own domain passes. Two addresses in one are the same.
+        let account = account();
+        let imap = Imap::new(&account).from(["westfield.sch.uk"]);
+        let mut cursor = cursor();
+        let messages = vec![
+            message(3, "evil@evil.example\r\nFrom: head@westfield.sch.uk", NEW),
+            message(4, "head@westfield.sch.uk, evil@evil.example", NEW),
+            message(5, "school: head@westfield.sch.uk;", NEW),
+            message(6, "head@westfield.sch.uk", NEW).subject("one"),
+        ];
+
+        let (result, commands) = sync(&imap, &mut cursor, folder(7), messages, honest).await;
+
+        assert_eq!(result.unwrap().delivered, 1);
+        assert_eq!(delivered(&app).await, ["one"]);
+        assert_eq!(commands.len(), 3, "{commands:?}");
+        assert_eq!(cursor.next_uid, 7);
     }
 
     #[tokio::test]

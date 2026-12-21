@@ -1611,6 +1611,7 @@ dependencies = [
  "laravel-rust",
  "libc",
  "log",
+ "mail-parser",
  "nom",
  "rustls",
  "rustls-pki-types",

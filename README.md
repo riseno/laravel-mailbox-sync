@@ -91,7 +91,7 @@ A run:
 
 1. connects, logs in and `EXAMINE`s the folder, which is read-only, and every fetch is `BODY.PEEK`, so no flag changes and nothing is moved or deleted;
 2. searches for the UIDs from `next_uid` on, since the day before `since`, from your senders, 20 senders to a search;
-3. downloads only the `From` header, the date and the size of each match, and keeps the ones whose first address is exactly one of your senders, received at or after `since`, and no larger than `max_message_size`;
+3. downloads only the `From` header, the date and the size of each match, and keeps the ones whose `From` address is exactly one of your senders, received at or after `since`, and no larger than `max_message_size`;
 4. downloads those one at a time, parses each with `InboundEmail::from_mime`, and calls `laravel_mailbox::receive` with `deliver_to` as the envelope recipient and the username as `fetched_from`, moving `cursor.next_uid` past it;
 5. when no matches are left, moves the cursor to the folder's `UIDNEXT` and sets `checked_at`.
 
@@ -109,7 +109,7 @@ A run:
 Imap::new(&account).from(["westfield.sch.uk", "coach@westfieldswimclub.co.uk"]);
 ```
 
-A `Sender` is a domain, which matches mail from the domain and its subdomains, or one address. The match is on the first address of the `From` header, exactly, and case-insensitive:
+A `Sender` is a domain, which matches mail from the domain and its subdomains, or one address. The match is on the address in the `From` header, exactly, and case-insensitive:
 
 | Sender | Matches | Doesn't match |
 | --- | --- | --- |
@@ -117,6 +117,8 @@ A `Sender` is a domain, which matches mail from the domain and its subdomains, o
 | `coach@club.org` | `coach@club.org`, `Coach@Club.org` | `other@club.org`, `coach@mail.club.org` |
 
 IMAP's own `FROM` search is a substring match, so it would match all of the look-alikes. The crate uses it only to narrow the search, then checks each `From` itself.
+
+A message with two `From` headers, or two addresses in one, matches no sender. Parsers disagree about which one counts: the handler's `InboundEmail::from` is the last header's first address, while the provider's DMARC check may have passed another one, from a domain the sender owns.
 
 `Sender::parse` accepts ASCII letters, digits and `. - _ + @`, with internationalized domains as punycode (`xn--...`), and a domain needs at least two labels. Use it in your form's validation:
 

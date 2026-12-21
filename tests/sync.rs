@@ -153,6 +153,9 @@ async fn look_alikes_and_display_names_arent_senders(app: Application) {
         ("\"westfield.sch.uk\" <evil@evil.example>", "display-name"),
         ("Office <office@mail.westfield.sch.uk>", "subdomain"),
         ("coach@club.org.example", "address-look-alike"),
+        // Parsers disagree about which `From` counts, so neither does.
+        ("evil@evil.example\r\nFrom: coach@club.org", "two-froms"),
+        ("coach@club.org, evil@evil.example", "two-addresses"),
         ("Coach@Club.org", "coach"),
     ] {
         support::append(&mut session, &folder, support::message(from, id), now).await;
@@ -161,7 +164,7 @@ async fn look_alikes_and_display_names_arent_senders(app: Application) {
 
     assert_eq!(synced.delivered, 2);
     assert_eq!(handed_over(&app).await, ["subdomain", "coach"]);
-    assert_eq!(cursor.next_uid, 6);
+    assert_eq!(cursor.next_uid, 8);
 }
 
 #[laravel::test(app = create)]
