@@ -48,6 +48,20 @@ async fn a_byte_every_29_seconds_hits_the_run_timeout() {
 }
 
 #[laravel::test(app = support::app)]
+async fn a_deeply_nested_bodystructure_is_refused_without_overflowing_the_stack() {
+    // imap-proto parses a `BODYSTRUCTURE` by recursing into each `(`. A thousand of them
+    // overflowed a 2 MiB stack, which aborts the whole process, before any login.
+    let deep = format!("* 1 FETCH (BODYSTRUCTURE {}\r\n", "(".repeat(100_000));
+    let server = Hostile::start(Reply::Send(deep), logged_in).await;
+    let account = server.account("localhost");
+
+    let error = support::imap(&account).start().await.unwrap_err();
+
+    assert!(matches!(error, SyncError::Misbehaved(_)), "{error:?}");
+    assert!(server.commands().is_empty());
+}
+
+#[laravel::test(app = support::app)]
 async fn a_certificate_for_another_name_is_tls() {
     let server = Hostile::start(greeting(), logged_in).await;
     // The certificate names `localhost`, not 127.0.0.1.

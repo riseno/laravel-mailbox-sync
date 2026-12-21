@@ -27,6 +27,14 @@ pub(crate) struct Limits {
 /// `{N}`, leaves nothing for a server to hide a literal in, such as an extension's attribute that
 /// imap-proto skips to its `)`.
 ///
+/// imap-proto parses a `BODYSTRUCTURE` by recursing into each `(`, with no limit on the depth, so
+/// a thousand of them overflow the stack and abort the process. The crate never asks for one, so
+/// the guard turns the `(` after each `BODYSTRUCTURE `, whatever its case, into a space, and the
+/// parser then refuses the response, before async-imap sees it. The words can be in a message
+/// too, where this changes that one byte. Refusing the response instead would let anyone who
+/// emails the user stop the mailbox for good, with `BODYSTRUCTURE (` in a `From` that the search
+/// matches.
+///
 /// It also counts the bytes against [`Limits::total`], fails a read after the server is silent
 /// for the read timeout as `TimedOut`, and, when the server closes the connection after a `BYE`,
 /// fails the read as `ConnectionAborted` with the `BYE`'s text, so a `BYE [UNAVAILABLE]` reads as
@@ -74,7 +82,15 @@ impl<S> Guarded<S> {
                 "The server sent more than the run's byte limit.",
             ));
         }
+        // A `BODYSTRUCTURE (` may straddle the last read, but not a response that's ready, which
+        // ended with a line break.
+        let start = self
+            .buffer
+            .len()
+            .saturating_sub(RECURSES.len() - 1)
+            .max(self.ready);
         self.buffer.extend_from_slice(bytes);
+        defuse(&mut self.buffer[start..]);
 
         while self.buffer.len() - self.ready >= self.needs {
             let next = &self.buffer[self.ready..];
@@ -107,6 +123,19 @@ impl<S> Guarded<S> {
             }
         }
         Ok(())
+    }
+}
+
+/// Where imap-proto starts recursing: the `(` that opens a body structure.
+const RECURSES: &[u8] = b"BODYSTRUCTURE (";
+
+/// Turns the `(` of each `BODYSTRUCTURE (` in `bytes` into a space.
+fn defuse(bytes: &mut [u8]) {
+    let last = RECURSES.len() - 1;
+    for start in 0..bytes.len().saturating_sub(last) {
+        if bytes[start..=start + last].eq_ignore_ascii_case(RECURSES) {
+            bytes[start + last] = b' ';
+        }
     }
 }
 
@@ -250,6 +279,42 @@ mod tests {
 
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert!(taken.len() <= first.len());
+    }
+
+    #[tokio::test]
+    async fn a_message_that_says_bodystructure_still_gets_through() {
+        let text = format!("Subject: BodyStructure {}\r\n\r\nHi\r\n", "(".repeat(5000));
+        let server = format!("* 1 FETCH (UID 1 BODY[] {{{}}}\r\n{text})\r\n", text.len());
+
+        let (taken, result) = read(server.as_bytes(), LIMITS).await;
+
+        assert!(result.is_ok());
+        assert_eq!(
+            taken,
+            server
+                .replacen("BodyStructure (", "BodyStructure  ", 1)
+                .as_bytes()
+        );
+    }
+
+    #[tokio::test]
+    async fn defuses_a_bodystructure_split_across_two_reads() {
+        // The guard reads 16 KiB at a time, so the last read ends inside `BODYSTRUCTURE (`.
+        let deep = b"* 1 FETCH (BODYSTRUCTURE ".as_slice();
+        let filler = 16 * 1024 - 7 - b"* 1 FETCH (".len();
+        let server = [
+            b"* OK ".as_slice(),
+            &vec![b'a'; filler - 7],
+            b"\r\n",
+            deep,
+            &[b'('; 10_000],
+        ]
+        .concat();
+
+        let (taken, result) = read(&server, LIMITS).await;
+
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(taken.len(), filler);
     }
 
     #[tokio::test]
