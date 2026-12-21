@@ -11,6 +11,10 @@
 //! The crate treats the server as hostile: it refuses hosts on private networks, verifies
 //! certificates, caps every response and the bytes per run, and keeps the password out of its
 //! errors and logs.
+//!
+//! Two features, both off by default: `public-suffix` adds `Sender::parse_strict`, which refuses
+//! public suffixes and shared mail services as domains, and `testing` adds the `testing` module,
+//! to put mail in a test server and read its flags.
 
 mod account;
 mod connection;
@@ -20,6 +24,8 @@ mod imap;
 mod sender;
 mod sync;
 mod synced;
+#[cfg(feature = "testing")]
+pub mod testing;
 
 pub use account::ImapAccount;
 pub use cursor::Cursor;

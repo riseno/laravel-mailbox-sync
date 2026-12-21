@@ -1,27 +1,41 @@
 use std::{fmt, io};
 
+use laravel::errors::Status;
+
 use crate::ImapAccount;
 
 /// Why a run stopped. [`is_permanent`](Self::is_permanent) says whether to pause the mailbox
 /// until the user changes something, or to try again later.
 ///
+/// Returned with `?` from a request, the errors the user can fix, such as a wrong password or a
+/// host that can't be reached, render as a `422` with their message, and the rest as a `500`.
+///
 /// Server text in an error is cut to 200 characters, with the username and password replaced by
 /// `[redacted]`: a hostile server knows the password, since it was sent to it, and could echo it
 /// back.
-#[derive(Debug)]
+#[derive(Debug, Status)]
 #[non_exhaustive]
 pub enum SyncError {
     /// The server refused the login. Pause the mailbox without retrying, since repeated bad
     /// logins can lock the account, and ask for a new app password.
+    #[status(422)]
     AuthFailed(String),
     /// The server's certificate doesn't verify, or the TLS handshake failed.
+    #[status(422)]
     Tls(String),
     /// The host resolves to a loopback, private or reserved address.
+    #[status(422)]
     Refused(String),
     /// The folder doesn't exist.
     FolderMissing(String),
+    /// What the user gave can't work: a string in `from` that isn't a [`Sender`](crate::Sender),
+    /// a host that isn't a host name, a line break in the username or password, or a server that
+    /// allows neither `LOGIN` nor `AUTHENTICATE PLAIN`. Nothing was sent.
+    #[status(422)]
+    Invalid(String),
     /// DNS, the connection or a read timed out or failed, or the server closed the connection.
     /// Back off.
+    #[status(422)]
     Unreachable(String),
     /// The server is limiting the account (RFC 5530's `LIMIT`, `UNAVAILABLE` or `INUSE`). Back
     /// off for longer.
@@ -29,16 +43,18 @@ pub enum SyncError {
     /// The server sent more than the limits allow, or a response that doesn't parse. Back off.
     Misbehaved(String),
     /// The mailbox handler returned an error. The cursor stays before that message, and the next
-    /// run hands it over again.
+    /// run hands it over again, until [`tries`](crate::Imap::tries) runs have failed on it.
     Handler(laravel::Error),
-    /// The input can't work, such as a string in `from` that isn't a [`Sender`](crate::Sender),
-    /// or trace logging that would log the password. Nothing was sent.
+    /// The app's own setup can't work, the same for every mailbox: trace logging that would log
+    /// the password, a `.trust` certificate that isn't PEM, no `deliver_to`, or a cursor for
+    /// another folder. Nothing was sent. It isn't permanent: fix the deploy, and the next run
+    /// works.
     Config(String),
 }
 
 impl SyncError {
     /// Whether the error stays until the user changes something: `AuthFailed`, `Tls`, `Refused`,
-    /// `FolderMissing` and `Config`.
+    /// `FolderMissing` and `Invalid`.
     pub fn is_permanent(&self) -> bool {
         matches!(
             self,
@@ -46,7 +62,7 @@ impl SyncError {
                 | Self::Tls(_)
                 | Self::Refused(_)
                 | Self::FolderMissing(_)
-                | Self::Config(_)
+                | Self::Invalid(_)
         )
     }
 
@@ -68,7 +84,7 @@ impl SyncError {
         match error {
             Error::Io(error) => Self::io(error, account),
             Error::No(text) => {
-                let text = server_text(&text, account);
+                let text = server_text(&plain(&text), account);
                 match code(&text) {
                     Some(Code::RateLimit) => Self::RateLimited(text),
                     Some(Code::Nonexistent) => Self::FolderMissing(text),
@@ -77,10 +93,11 @@ impl SyncError {
                 }
             }
             Error::ConnectionLost => Self::Unreachable("The server closed the connection.".into()),
-            Error::Validate(_) => Self::Config(
+            Error::Validate(_) => Self::Invalid(
                 "The username, the password or the folder has a line break, which IMAP can't send."
                     .into(),
             ),
+            Error::Bad(text) => Self::Misbehaved(server_text(&plain(&text), account)),
             other => Self::Misbehaved(server_text(&other.to_string(), account)),
         }
     }
@@ -109,17 +126,22 @@ impl SyncError {
 
 impl fmt::Display for SyncError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::AuthFailed(text) => write!(f, "The IMAP server refused the login: {text}"),
-            Self::Tls(text) => write!(f, "The IMAP server's TLS failed: {text}"),
-            Self::Refused(text) | Self::Config(text) => f.write_str(text),
-            Self::FolderMissing(text) => write!(f, "The folder doesn't exist: {text}"),
-            Self::Unreachable(text) => write!(f, "The IMAP server can't be reached: {text}"),
-            Self::RateLimited(text) => {
-                write!(f, "The IMAP server is limiting the account: {text}")
+        let (what, text) = match self {
+            Self::AuthFailed(text) => ("The IMAP server refused the login", text),
+            Self::Tls(text) => ("The IMAP server's TLS failed", text),
+            Self::FolderMissing(text) => ("The folder doesn't exist", text),
+            Self::Unreachable(text) => ("The IMAP server can't be reached", text),
+            Self::RateLimited(text) => ("The IMAP server is limiting the account", text),
+            Self::Misbehaved(text) => ("The IMAP server misbehaved", text),
+            Self::Refused(text) | Self::Invalid(text) | Self::Config(text) => {
+                return f.write_str(text);
             }
-            Self::Misbehaved(text) => write!(f, "The IMAP server misbehaved: {text}"),
-            Self::Handler(error) => write!(f, "The mailbox handler failed: {error}"),
+            Self::Handler(error) => return write!(f, "The mailbox handler failed: {error}"),
+        };
+        if text.is_empty() {
+            write!(f, "{what}.")
+        } else {
+            write!(f, "{what}: {text}")
         }
     }
 }
@@ -154,6 +176,45 @@ fn code(text: &str) -> Option<Code> {
     } else {
         None
     }
+}
+
+/// The server's own text in a `NO` or `BAD` that async-imap formats with `Debug`, as
+/// `code: None, info: Some("[LIMIT] Too many")` or `outcome: Outcome { .., information: Some(..) }`:
+/// `[LIMIT] Too many`, or nothing for `None`. Other text is kept as it is.
+fn plain(text: &str) -> String {
+    if !text.starts_with("code: ") && !text.starts_with("outcome: ") {
+        return text.to_owned();
+    }
+    // A `"` inside the string is escaped, so the marker can only be the field itself.
+    let literal = ["info: Some(\"", "information: Some(\""]
+        .iter()
+        .find_map(|marker| text.find(marker).map(|at| &text[at + marker.len()..]));
+    let Some(literal) = literal else {
+        return String::new();
+    };
+
+    let mut plain = String::new();
+    let mut chars = literal.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => break,
+            '\\' => match chars.next() {
+                Some('n') => plain.push('\n'),
+                Some('r') => plain.push('\r'),
+                Some('t') => plain.push('\t'),
+                Some('0') => plain.push('\0'),
+                // `\u{202e}`, a character `Debug` escapes.
+                Some('u') => {
+                    let hex: String = chars.by_ref().skip(1).take_while(|&c| c != '}').collect();
+                    plain.extend(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32));
+                }
+                Some(c) => plain.push(c),
+                None => break,
+            },
+            c => plain.push(c),
+        }
+    }
+    plain
 }
 
 /// The server's `text`, safe to show and log: the password and the username replaced, also as
@@ -260,6 +321,59 @@ mod tests {
             login(Error::Io(guarded)),
             SyncError::Misbehaved(_)
         ));
+    }
+
+    #[test]
+    fn display_shows_the_servers_text_not_async_imaps_struct() {
+        let login = |text: &str| {
+            SyncError::imap_with(Error::No(text.into()), &account(), SyncError::AuthFailed)
+        };
+
+        assert_eq!(
+            login(r#"code: None, info: Some("[AUTHENTICATIONFAILED] Say \"hi\".")"#).to_string(),
+            r#"The IMAP server refused the login: [AUTHENTICATIONFAILED] Say "hi"."#
+        );
+        assert_eq!(
+            login(r#"outcome: Outcome { code: Some(Alert), information: Some("Use an app password") }"#)
+                .to_string(),
+            "The IMAP server refused the login: Use an app password"
+        );
+        assert_eq!(
+            login("code: None, info: None").to_string(),
+            "The IMAP server refused the login."
+        );
+    }
+
+    fn app() -> laravel::Application {
+        laravel::Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .create()
+    }
+
+    #[laravel::test(app = app)]
+    async fn what_the_user_can_fix_renders_as_a_422_with_its_message() {
+        let text = || "[AUTHENTICATIONFAILED] No".to_owned();
+        for error in [
+            SyncError::AuthFailed(text()),
+            SyncError::Tls(text()),
+            SyncError::Refused(text()),
+            SyncError::Invalid(text()),
+            SyncError::Unreachable(text()),
+        ] {
+            let message = error.to_string();
+            let error = laravel::Error::from(error);
+
+            assert_eq!(error.status(), 422, "{message}");
+            assert_eq!(laravel::errors::public_message(&error), message);
+        }
+        for error in [
+            SyncError::Misbehaved(text()),
+            SyncError::RateLimited(text()),
+            SyncError::FolderMissing(text()),
+            SyncError::Config(text()),
+        ] {
+            assert_eq!(laravel::Error::from(error).status(), 500);
+        }
     }
 
     #[test]

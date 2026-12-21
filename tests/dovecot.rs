@@ -60,3 +60,15 @@ async fn a_folder_that_doesnt_exist_is_folder_missing() {
 
     assert!(matches!(error, SyncError::FolderMissing(_)), "{error:?}");
 }
+
+#[tokio::test]
+async fn check_tests_the_login_without_the_application_or_a_cursor() {
+    require_dovecot!();
+    let account = support::sam();
+    support::imap(&account).check().await.unwrap();
+
+    let wrong = support::dovecot(support::USER, "not-the-password");
+    let error = support::imap(&wrong).check().await.unwrap_err();
+
+    assert!(matches!(error, SyncError::AuthFailed(_)), "{error:?}");
+}

@@ -1,5 +1,7 @@
+use std::collections::BTreeSet;
 use std::time::Duration;
 
+use crate::connection::Folder;
 use crate::{Cursor, ImapAccount, Sender, SyncError, Synced, connection, sync};
 
 /// Reads one folder of an [`ImapAccount`]: [`start`](Self::start) when the user connects it, then
@@ -27,6 +29,7 @@ pub struct Imap<'a> {
     pub(crate) max_messages: usize,
     pub(crate) max_message_size: usize,
     pub(crate) max_bytes: usize,
+    pub(crate) tries: u32,
     pub(crate) timeout: Duration,
     pub(crate) roots: Vec<Vec<u8>>,
     pub(crate) allow_private_network: bool,
@@ -34,7 +37,7 @@ pub struct Imap<'a> {
 
 impl<'a> Imap<'a> {
     /// Reads `INBOX`, with at most 20 messages, 25 MiB a message and 100 MiB a run, for two
-    /// minutes a run.
+    /// minutes a run, and 5 tries for each message.
     pub fn new(account: &'a ImapAccount) -> Self {
         Self {
             account,
@@ -45,6 +48,7 @@ impl<'a> Imap<'a> {
             max_messages: 20,
             max_message_size: 25 * 1024 * 1024,
             max_bytes: 100 * 1024 * 1024,
+            tries: 5,
             timeout: Duration::from_secs(120),
             roots: Vec::new(),
             allow_private_network: false,
@@ -59,7 +63,7 @@ impl<'a> Imap<'a> {
 
     /// The senders whose mail is fetched: [`Sender`]s, or strings that parse as one, such as
     /// `westfield.sch.uk` or `coach@club.org`. A string that doesn't makes `sync` return
-    /// [`SyncError::Config`] before connecting.
+    /// [`SyncError::Invalid`] before connecting.
     pub fn from<I>(mut self, senders: I) -> Self
     where
         I: IntoIterator,
@@ -102,6 +106,16 @@ impl<'a> Imap<'a> {
         self
     }
 
+    /// How many runs try to hand a message over, 5 by default, as a job's `tries`. Each run whose
+    /// handler fails on it returns [`SyncError::Handler`], with the cursor still before it, and
+    /// the last one skips it as [`SkipReason::HandlerFailed`](crate::SkipReason::HandlerFailed)
+    /// and carries on, so one message the handler can't take doesn't hold up the rest.
+    /// [`Cursor::rewind`] hands it over again.
+    pub fn tries(mut self, tries: u32) -> Self {
+        self.tries = tries.max(1);
+        self
+    }
+
     /// How long a whole run may take.
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
@@ -126,19 +140,33 @@ impl<'a> Imap<'a> {
     /// only mail received from now on is fetched. Use it to test the account when the user
     /// connects it.
     pub async fn start(&self) -> Result<Cursor, SyncError> {
+        let folder = self.examine().await?;
+        let now = laravel::now().timestamp();
+        Ok(Cursor {
+            folder: self.folder.clone(),
+            uid_validity: folder.uid_validity,
+            next_uid: folder.uid_next,
+            since: now,
+            checked_at: now,
+            recheck_from: folder.uid_next,
+            seen: BTreeSet::new(),
+            failing: None,
+        })
+    }
+
+    /// Logs in, `EXAMINE`s the folder and logs out, as [`start`](Self::start) does, without a
+    /// cursor. Use it to test a new app password for a paused mailbox, and keep its old cursor,
+    /// so the mail that came meanwhile is still fetched.
+    pub async fn check(&self) -> Result<(), SyncError> {
+        self.examine().await.map(drop)
+    }
+
+    async fn examine(&self) -> Result<Folder, SyncError> {
         self.within_timeout(async {
             let mut session = connection::open(self).await?;
             let folder = connection::examine(&mut session, &self.folder, self.account).await?;
             let _ = session.logout().await;
-
-            let now = laravel::now().timestamp();
-            Ok(Cursor {
-                folder: self.folder.clone(),
-                uid_validity: folder.uid_validity,
-                next_uid: folder.uid_next,
-                since: now,
-                checked_at: now,
-            })
+            Ok(folder)
         })
         .await
     }
@@ -153,7 +181,7 @@ impl<'a> Imap<'a> {
     /// It needs the application context, as `receive` does.
     pub async fn sync(&self, cursor: &mut Cursor) -> Result<Synced, SyncError> {
         if self.invalid_sender {
-            return Err(SyncError::Config(
+            return Err(SyncError::Invalid(
                 "A sender in `from` isn't a domain or an email address.".into(),
             ));
         }
@@ -179,7 +207,7 @@ impl<'a> Imap<'a> {
     }
 
     /// `work`, cut off after the run's timeout.
-    async fn within_timeout<T>(
+    pub(crate) async fn within_timeout<T>(
         &self,
         work: impl Future<Output = Result<T, SyncError>>,
     ) -> Result<T, SyncError> {

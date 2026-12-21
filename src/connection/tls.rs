@@ -27,7 +27,8 @@ pub(super) fn config(roots: &[Vec<u8>]) -> Result<Arc<ClientConfig>, SyncError> 
         extra.extend(certificates);
     }
 
-    let tls_error = |error: rustls::Error| SyncError::Tls(error.to_string());
+    // The platform's verifier, such as one without its root store: every mailbox's, not the user's.
+    let tls_error = |error: rustls::Error| SyncError::Config(error.to_string());
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier = Verifier::new_with_extra_roots(extra, provider.clone()).map_err(tls_error)?;
     let config = ClientConfig::builder_with_provider(provider)
@@ -62,5 +63,19 @@ pub(super) async fn handshake(
         Err(_) => Err(SyncError::Unreachable(
             "The TLS handshake timed out.".into(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::config;
+    use crate::SyncError;
+
+    #[test]
+    fn a_bad_trust_pem_is_the_apps_setup_and_doesnt_pause_the_mailbox() {
+        let error = config(&[b"not a certificate".to_vec()]).unwrap_err();
+
+        assert!(matches!(error, SyncError::Config(_)), "{error:?}");
+        assert!(!error.is_permanent());
     }
 }

@@ -33,10 +33,22 @@ rustls-pki-types = { version = "1", features = ["std"] }
 rustls-platform-verifier = "0.7"
 tokio = { version = "1", features = ["io-util", "net", "time"] }
 tokio-rustls = { version = "0.26", default-features = false }
+# Mozilla's Public Suffix List, built in, for `Sender::parse_strict`.
+psl = { version = "2", optional = true }
+
+[features]
+# `Sender::parse_strict`, which refuses public suffixes and shared mail services as domains.
+public-suffix = ["dep:psl"]
+# `laravel_mailbox_sync::testing`, to put mail in a test server and read its flags.
+testing = []
 
 [dev-dependencies]
+serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt", "sync", "test-util"] }
 
 # On macOS, the huge-literal test reads its peak memory with getrusage.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 libc = "0.2"
+
+[package.metadata.docs.rs]
+all-features = true

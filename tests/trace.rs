@@ -26,5 +26,7 @@ async fn trace_logging_refuses_to_log_in(app: Application) {
         matches!(error, SyncError::Config(ref text) if text.contains("Trace logging")),
         "{error:?}"
     );
+    // The deploy's mistake, not the user's: it mustn't pause every mailbox.
+    assert!(!error.is_permanent());
     assert_eq!(server.connections(), 0);
 }

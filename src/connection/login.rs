@@ -46,7 +46,7 @@ where
     } else if has("AUTH=PLAIN") {
         client.authenticate("PLAIN", Plain(account)).await
     } else {
-        return Err(SyncError::Config(
+        return Err(SyncError::Invalid(
             "The IMAP server allows neither LOGIN nor AUTHENTICATE PLAIN.".into(),
         ));
     };

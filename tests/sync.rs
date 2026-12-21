@@ -168,6 +168,32 @@ async fn look_alikes_and_display_names_arent_senders(app: Application) {
 }
 
 #[laravel::test(app = create)]
+async fn mail_in_the_second_of_connecting_is_handed_over_and_the_second_before_isnt(
+    app: Application,
+) {
+    require_dovecot!();
+    let _turn = turn().await;
+    // `since` has a fraction of a second, which `INTERNALDATE` doesn't.
+    let second = now(&app);
+    app.travel_to(second + SignedDuration::from_millis(600));
+    let mut session = support::session().await;
+    let folder = support::folder(&mut session).await;
+    let account = support::sam();
+    let mut cursor = imap(&account, &folder).start().await.unwrap();
+
+    // Both arrive after connecting. The one dated the second before is old mail moved in.
+    let before = second - SignedDuration::from_secs(1);
+    for (received, id) in [(second, "same-second"), (before, "second-before")] {
+        let message = support::message("coach@club.org", id);
+        support::append(&mut session, &folder, message, received).await;
+    }
+    let synced = imap(&account, &folder).sync(&mut cursor).await.unwrap();
+
+    assert_eq!(synced.delivered, 1);
+    assert_eq!(handed_over(&app).await, ["same-second"]);
+}
+
+#[laravel::test(app = create)]
 async fn old_mail_moved_into_the_folder_isnt_handed_over(app: Application) {
     require_dovecot!();
     let _turn = turn().await;
@@ -358,4 +384,41 @@ async fn fetch_replies_for_uids_it_didnt_ask_for_are_ignored(app: Application) {
         "{commands:?}"
     );
     assert!(!commands.iter().any(|command| command.contains("FETCH 2")));
+}
+
+#[cfg(feature = "testing")]
+#[laravel::test(app = create)]
+async fn the_testing_helpers_put_mail_in_and_read_its_flags(app: Application) {
+    use laravel_mailbox_sync::testing;
+
+    require_dovecot!();
+    let _turn = turn().await;
+    let now = now(&app);
+    let account = support::sam();
+    let folder = format!("testing-{}", Timestamp::now().as_nanosecond());
+    let imap = imap(&account, &folder);
+    testing::create_folder(&imap).await.unwrap();
+    // A second time, as a rerun against the same Dovecot would.
+    testing::create_folder(&imap).await.unwrap();
+    let old = support::message("coach@club.org", "before-connecting");
+    testing::append(&imap, old, now - hours(48)).await.unwrap();
+    let mut cursor = imap.start().await.unwrap();
+
+    testing::append(&imap, support::message("coach@club.org", "new"), now)
+        .await
+        .unwrap();
+    let synced = imap.sync(&mut cursor).await.unwrap();
+
+    assert_eq!(synced.delivered, 1);
+    assert_eq!(handed_over(&app).await, ["new"]);
+    let flags = testing::flags(&imap).await.unwrap();
+    assert_eq!(
+        flags.iter().map(|(uid, _)| *uid).collect::<Vec<_>>(),
+        [1, 2]
+    );
+    assert!(
+        flags
+            .iter()
+            .all(|(_, flags)| !flags.iter().any(|flag| flag == "\\Seen"))
+    );
 }

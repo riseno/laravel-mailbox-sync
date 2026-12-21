@@ -1,7 +1,8 @@
 #!/bin/sh
 # Makes the tests' throwaway CA and the `localhost` certificate it signs, which Dovecot and the
 # hostile server present. The certificate lasts 825 days, the most macOS accepts, so run this again
-# before it expires: the tests then fail with `Tls("invalid peer certificate: Expired")`.
+# before it expires: the tests then fail with `Tls("invalid peer certificate: Expired")`. It needs
+# OpenSSL 3: macOS's LibreSSL writes EC keys with explicit curve parameters, which rustls refuses.
 set -eu
 cd "$(dirname "$0")"
 work=$(mktemp -d)

@@ -36,7 +36,7 @@ pub(crate) async fn open(imap: &Imap<'_>) -> Result<Session, SyncError> {
     let account = imap.account;
     let config = tls::config(&imap.roots)?;
     let name = ServerName::try_from(account.host.clone())
-        .map_err(|_| SyncError::Config(format!("`{}` isn't a host name.", account.host)))?;
+        .map_err(|_| SyncError::Invalid(format!("`{}` isn't a host name.", account.host)))?;
 
     let addresses =
         resolve::resolve(&account.host, account.port, imap.allow_private_network).await?;

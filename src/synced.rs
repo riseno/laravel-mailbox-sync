@@ -27,4 +27,7 @@ pub enum SkipReason {
     TooLarge,
     /// Its body doesn't parse as a MIME message.
     NotMime,
+    /// The handler failed on it in [`tries`](crate::Imap::tries) runs. The earlier ones returned
+    /// [`SyncError::Handler`](crate::SyncError::Handler) with its error.
+    HandlerFailed,
 }
