@@ -13,15 +13,19 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
+    env:
+      DOVECOT_TEST_PORT: 57993
     steps:
       - uses: actions/checkout@v7
+      # A service container can't mount the repository's config and certificate, so Dovecot
+      # starts here, from compose.yaml.
+      - run: docker compose up --detach --wait
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
-      # TODO(P2): a Dovecot service and the hostile-server tests.
       - run: cargo test
       - run: cargo doc --no-deps
         env:

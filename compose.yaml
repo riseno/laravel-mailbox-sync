@@ -1,0 +1,22 @@
+# Dovecot for the integration tests, with the users in tests/dovecot/users and the `localhost`
+# certificate from tests/fixtures. Its IMAPS port is DOVECOT_TEST_PORT, which the tests read too:
+#
+#     export DOVECOT_TEST_PORT=57993
+#     docker compose up --detach --wait
+#     cargo test
+services:
+  dovecot:
+    image: dovecot/dovecot:2.4.5
+    ports:
+      - "127.0.0.1:${DOVECOT_TEST_PORT:-57993}:31993"
+    volumes:
+      - ./tests/dovecot/auth.conf:/etc/dovecot/conf.d/auth.conf:ro
+      - ./tests/dovecot/users:/etc/dovecot/users:ro
+      - ./tests/fixtures/test-only-localhost.pem:/etc/dovecot/ssl/tls.crt:ro
+      - ./tests/fixtures/test-only-localhost.key:/etc/dovecot/ssl/tls.key:ro
+    healthcheck:
+      # The image has no curl or nc. s_client exits 0 once the TLS handshake on IMAPS works.
+      test: ["CMD-SHELL", "openssl s_client -connect 127.0.0.1:31993 </dev/null >/dev/null 2>&1"]
+      start_period: 30s
+      start_interval: 1s
+      interval: 1m
