@@ -141,3 +141,31 @@ pub fn message(from: &str, id: &str) -> String {
          Content-Type: text/plain\r\n\r\nHello from {id}.\r\n"
     )
 }
+
+pub const MIB: usize = 1024 * 1024;
+
+/// The process's peak resident memory, in bytes.
+#[cfg(target_os = "linux")]
+pub fn peak_memory() -> usize {
+    // Not getrusage: Linux keeps `ru_maxrss` across exec, so it would start at cargo's own peak.
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let kib = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .and_then(|value| value.trim().strip_suffix(" kB"))
+        .expect("/proc/self/status has VmHWM");
+    kib.parse::<usize>().unwrap() * 1024
+}
+
+/// The process's peak resident memory, in bytes.
+#[cfg(target_os = "macos")]
+pub fn peak_memory() -> usize {
+    // SAFETY: getrusage only writes the struct it's given.
+    let usage = unsafe {
+        let mut usage = std::mem::zeroed::<libc::rusage>();
+        assert_eq!(libc::getrusage(libc::RUSAGE_SELF, &mut usage), 0);
+        usage
+    };
+    // In bytes, on macOS.
+    usize::try_from(usage.ru_maxrss).unwrap()
+}

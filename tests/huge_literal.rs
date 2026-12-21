@@ -8,8 +8,6 @@ mod support;
 use laravel_mailbox_sync::SyncError;
 use support::hostile::{Hostile, Reply, greeting};
 
-const MIB: usize = 1024 * 1024;
-
 #[laravel::test(app = support::app)]
 async fn a_huge_literal_is_refused_before_async_imap_allocates_it() {
     // async-imap refuses a literal over its 512 MiB cap itself, but below that it grows its
@@ -31,32 +29,10 @@ async fn a_huge_literal_is_refused_before_async_imap_allocates_it() {
         );
     }
 
-    let peak = peak_memory();
-    assert!(peak < 64 * MIB, "the peak memory was {} MiB", peak / MIB);
-}
-
-/// The process's peak resident memory, in bytes.
-#[cfg(target_os = "linux")]
-fn peak_memory() -> usize {
-    // Not getrusage: Linux keeps `ru_maxrss` across exec, so it would start at cargo's own peak.
-    let status = std::fs::read_to_string("/proc/self/status").unwrap();
-    let kib = status
-        .lines()
-        .find_map(|line| line.strip_prefix("VmHWM:"))
-        .and_then(|value| value.trim().strip_suffix(" kB"))
-        .expect("/proc/self/status has VmHWM");
-    kib.parse::<usize>().unwrap() * 1024
-}
-
-/// The process's peak resident memory, in bytes.
-#[cfg(target_os = "macos")]
-fn peak_memory() -> usize {
-    // SAFETY: getrusage only writes the struct it's given.
-    let usage = unsafe {
-        let mut usage = std::mem::zeroed::<libc::rusage>();
-        assert_eq!(libc::getrusage(libc::RUSAGE_SELF, &mut usage), 0);
-        usage
-    };
-    // In bytes, on macOS.
-    usize::try_from(usage.ru_maxrss).unwrap()
+    let peak = support::peak_memory();
+    assert!(
+        peak < 64 * support::MIB,
+        "the peak memory was {} MiB",
+        peak / support::MIB
+    );
 }

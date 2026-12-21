@@ -46,6 +46,9 @@ where
         (1, cursor.since.max(search::day_before(cursor.checked_at)))
     };
 
+    // Only the lowest `max_messages` are fetched, and one more says there are more, so a server
+    // that answers with millions of UIDs can't make the run keep them.
+    let keep = imap.max_messages.saturating_add(1);
     let mut found = BTreeSet::new();
     for search in search::searches(&imap.senders, next_uid, floor) {
         command(session, &search, imap.account, |response| {
@@ -54,7 +57,12 @@ where
                 // Mail from `UIDNEXT` on arrived after `EXAMINE`, and waits for the next run, so
                 // the cursor never passes the `UIDNEXT` it ends at.
                 let wanted = next_uid..folder.uid_next;
-                found.extend(uids.iter().filter(|uid| wanted.contains(uid)));
+                for &uid in uids.iter().filter(|uid| wanted.contains(uid)) {
+                    found.insert(uid);
+                    if found.len() > keep {
+                        found.pop_last();
+                    }
+                }
             }
         })
         .await?;

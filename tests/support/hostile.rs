@@ -29,6 +29,9 @@ pub enum Reply {
     Endless(String, String),
     /// These bytes one at a time, this far apart.
     Drip(String, Duration),
+    /// `line(0)`, `line(1)` and so on until it gives `None`, each made as it's sent, for a reply
+    /// too big to keep.
+    Lines(Arc<dyn Fn(usize) -> Option<String> + Send + Sync>),
 }
 
 pub fn greeting() -> Reply {
@@ -148,6 +151,11 @@ async fn send(write: &mut (impl AsyncWrite + Unpin), reply: Reply) -> io::Result
             write.write_all(first.as_bytes()).await?;
             loop {
                 write.write_all(again.as_bytes()).await?;
+            }
+        }
+        Reply::Lines(line) => {
+            for line in (0..).map_while(|i| line(i)) {
+                write.write_all(line.as_bytes()).await?;
             }
         }
         Reply::Drip(bytes, gap) => {
