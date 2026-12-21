@@ -19,7 +19,9 @@ use mail_parser::{HeaderName, MessageParser};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::connection::Folder;
-use crate::{Cursor, Imap, ImapAccount, Sender, SkipReason, Skipped, SyncError, Synced};
+use crate::{
+    Cursor, Defer, Deferred, Imap, ImapAccount, Sender, SkipReason, Skipped, SyncError, Synced,
+};
 
 /// Syncs `folder`, which `session` has `EXAMINE`d, handing each message to the routes with
 /// `deliver_to` as its envelope recipient.
@@ -44,6 +46,7 @@ where
         cursor.recheck_from = 1;
         cursor.seen.clear();
         cursor.failing = None;
+        cursor.deferring = None;
     }
     // `INTERNALDATE` has whole seconds, so mail in the second of `since` counts as after it.
     let second = TimestampRound::new()
@@ -113,6 +116,13 @@ where
             } else {
                 match hand_over(imap, session, uid, deliver_to, &mut synced).await {
                     Ok(bytes) => downloaded += bytes,
+                    // The rest wait too, so nothing is handed over before it.
+                    Err(SyncError::Handler(error)) if error.is::<Defer>() => {
+                        let runs = again(&mut cursor.deferring, uid);
+                        synced.deferred = Some(Deferred { uid, runs });
+                        synced.more = false;
+                        break;
+                    }
                     Err(SyncError::Handler(error)) => {
                         failed(imap, cursor, uid, error)?;
                         synced.skipped.push(Skipped {
@@ -127,12 +137,14 @@ where
         // Handed over, skipped or not from a sender: either way, no run looks at it again.
         cursor.next_uid = cursor.next_uid.max(uid.saturating_add(1));
         cursor.seen.insert(uid);
-        if cursor.failing.is_some_and(|(failed, _)| failed == uid) {
-            cursor.failing = None;
+        for counted in [&mut cursor.failing, &mut cursor.deferring] {
+            if counted.is_some_and(|(last, _)| last == uid) {
+                *counted = None;
+            }
         }
     }
 
-    if !synced.more {
+    if !synced.more && synced.deferred.is_none() {
         cursor.next_uid = cursor.next_uid.max(folder.uid_next);
         cursor.recheck_from = start;
         cursor.seen.retain(|&uid| uid >= start);
@@ -149,15 +161,20 @@ fn failed(
     uid: u32,
     error: laravel::Error,
 ) -> Result<(), SyncError> {
-    let failures = match cursor.failing {
-        Some((failed, failures)) if failed == uid => failures + 1,
-        _ => 1,
-    };
-    if failures < imap.tries {
-        cursor.failing = Some((uid, failures));
+    if again(&mut cursor.failing, uid) < imap.tries {
         return Err(SyncError::Handler(error));
     }
     Ok(())
+}
+
+/// Counts one more run in a row on `uid`, and returns how many.
+fn again(counted: &mut Option<(u32, u32)>, uid: u32) -> u32 {
+    let runs = match *counted {
+        Some((last, runs)) if last == uid => runs + 1,
+        _ => 1,
+    };
+    *counted = Some((uid, runs));
+    runs
 }
 
 /// What the header prefetch says about a candidate.
@@ -399,7 +416,9 @@ mod tests {
 
     use super::{internal_date, run};
     use crate::connection::Folder;
-    use crate::{Cursor, Imap, ImapAccount, SkipReason, Skipped, SyncError, Synced};
+    use crate::{
+        Cursor, Defer, Deferred, Imap, ImapAccount, SkipReason, Skipped, SyncError, Synced,
+    };
 
     /// What the family's handler got: the slug its route matched, and the email.
     #[derive(Default)]
@@ -426,8 +445,10 @@ mod tests {
         Params(slug): Params<String>,
         inbox: Inject<Inbox>,
     ) -> laravel::Result<()> {
-        if email.subject.as_deref() == Some("Fails") {
-            return Err(laravel::Error::msg("The handler failed."));
+        match email.subject.as_deref() {
+            Some("Fails") => return Err(laravel::Error::msg("The handler failed.")),
+            Some("Defer") => return Err(Defer.into()),
+            _ => {}
         }
         inbox.0.lock().unwrap().push((slug, email));
         Ok(())
@@ -610,6 +631,7 @@ mod tests {
             recheck_from: 3,
             seen: BTreeSet::new(),
             failing: None,
+            deferring: None,
         }
     }
 
@@ -1081,6 +1103,49 @@ mod tests {
 
         assert_eq!(result.unwrap().skipped[0].reason, SkipReason::HandlerFailed);
         assert_eq!(delivered(&app).await, ["next"]);
+    }
+
+    #[laravel::test(app = create)]
+    async fn a_deferred_message_stops_the_run_without_counting_a_try(app: Application) {
+        // With one try, a deferral counted as a try would skip the message at once. With two
+        // messages a run, `more` would be set, and an app that runs again at once would spin.
+        let account = account();
+        let imap = Imap::new(&account)
+            .from(["westfield.sch.uk"])
+            .tries(1)
+            .max_messages(2);
+        let mut cursor = cursor();
+        let messages = |second| {
+            vec![
+                message(3, "head@westfield.sch.uk", NEW).subject("first"),
+                message(4, "head@westfield.sch.uk", NEW).subject(second),
+                message(5, "head@westfield.sch.uk", NEW).subject("third"),
+            ]
+        };
+
+        for runs in 1..=3 {
+            let (result, commands) =
+                sync(&imap, &mut cursor, folder(6), messages("Defer"), honest).await;
+
+            let synced = result.unwrap();
+            assert_eq!(synced.deferred, Some(Deferred { uid: 4, runs }));
+            assert!(synced.skipped.is_empty());
+            assert!(!synced.more);
+            assert_eq!(
+                commands.last().unwrap(),
+                "UID FETCH 4 BODY.PEEK[]<0.26214401>"
+            );
+            assert_eq!(cursor.next_uid, 4);
+            assert_eq!(cursor.checked_at, time("2026-12-10T12:00:00Z"));
+        }
+        assert_eq!(delivered(&app).await, ["first"]);
+
+        let (result, _) = sync(&imap, &mut cursor, folder(6), messages("second"), honest).await;
+
+        let synced = result.unwrap();
+        assert_eq!((synced.delivered, synced.deferred), (2, None));
+        assert_eq!(delivered(&app).await, ["first", "second", "third"]);
+        assert_eq!((cursor.next_uid, cursor.deferring), (6, None));
     }
 
     #[laravel::test(app = create)]

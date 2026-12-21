@@ -31,6 +31,9 @@ pub struct Cursor {
     pub(crate) seen: BTreeSet<u32>,
     /// The message whose hand-over failed, and in how many runs in a row.
     pub(crate) failing: Option<(u32, u32)>,
+    /// The message the handler deferred, and in how many runs in a row. 0.1.0's cursors have
+    /// none, which serde reads as `None`.
+    pub(crate) deferring: Option<(u32, u32)>,
 }
 
 impl Cursor {
@@ -42,5 +45,29 @@ impl Cursor {
         self.recheck_from = self.recheck_from.min(uid);
         self.seen.retain(|&seen| seen < uid);
         self.failing = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cursor_saved_by_0_1_0_still_loads() {
+        let cursor = Cursor {
+            folder: "INBOX".into(),
+            uid_validity: 1,
+            next_uid: 3,
+            since: "2026-12-01T00:00:00Z".parse().unwrap(),
+            checked_at: "2026-12-10T12:00:00Z".parse().unwrap(),
+            recheck_from: 3,
+            seen: BTreeSet::from([4]),
+            failing: Some((3, 2)),
+            deferring: None,
+        };
+        let mut saved = serde_json::to_value(&cursor).unwrap();
+        saved.as_object_mut().unwrap().remove("deferring").unwrap();
+
+        assert_eq!(serde_json::from_value::<Cursor>(saved).unwrap(), cursor);
     }
 }

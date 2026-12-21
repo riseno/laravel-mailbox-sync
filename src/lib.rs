@@ -32,4 +32,4 @@ pub use cursor::Cursor;
 pub use error::SyncError;
 pub use imap::Imap;
 pub use sender::Sender;
-pub use synced::{SkipReason, Skipped, Synced};
+pub use synced::{Defer, Deferred, SkipReason, Skipped, Synced};

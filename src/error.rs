@@ -43,7 +43,9 @@ pub enum SyncError {
     /// The server sent more than the limits allow, or a response that doesn't parse. Back off.
     Misbehaved(String),
     /// The mailbox handler returned an error. The cursor stays before that message, and the next
-    /// run hands it over again, until [`tries`](crate::Imap::tries) runs have failed on it.
+    /// run hands it over again, until [`tries`](crate::Imap::tries) runs have failed on it. A
+    /// handler that returns [`Defer`](crate::Defer) isn't an error: the run returns `Ok`, with
+    /// [`Synced::deferred`](crate::Synced::deferred).
     Handler(laravel::Error),
     /// The app's own setup can't work, the same for every mailbox: trace logging that would log
     /// the password, a `.trust` certificate that isn't PEM, no `deliver_to`, or a cursor for

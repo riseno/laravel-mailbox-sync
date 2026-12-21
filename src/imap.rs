@@ -110,7 +110,8 @@ impl<'a> Imap<'a> {
     /// handler fails on it returns [`SyncError::Handler`], with the cursor still before it, and
     /// the last one skips it as [`SkipReason::HandlerFailed`](crate::SkipReason::HandlerFailed)
     /// and carries on, so one message the handler can't take doesn't hold up the rest.
-    /// [`Cursor::rewind`] hands it over again.
+    /// [`Cursor::rewind`] hands it over again. A handler that returns [`Defer`](crate::Defer)
+    /// doesn't use a try.
     pub fn tries(mut self, tries: u32) -> Self {
         self.tries = tries.max(1);
         self
@@ -151,6 +152,7 @@ impl<'a> Imap<'a> {
             recheck_from: folder.uid_next,
             seen: BTreeSet::new(),
             failing: None,
+            deferring: None,
         })
     }
 

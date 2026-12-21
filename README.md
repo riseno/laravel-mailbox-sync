@@ -144,7 +144,7 @@ A run:
 4. downloads those one at a time, parses each with `InboundEmail::from_mime`, and calls `laravel_mailbox::receive` with `deliver_to` as the envelope recipient and the username as `fetched_from`, moving `cursor.next_uid` past it;
 5. when no matches are left, moves the cursor to the folder's `UIDNEXT` and sets `checked_at`.
 
-`sync` returns `Synced { delivered, skipped, more }`. `more` means matches were left for the next run, past `max_messages` or `max_bytes`. `skipped` lists the messages from your senders that weren't handed over: `TooLarge`, whose body was never downloaded, `NotMime`, and `HandlerFailed` (below). Log them, with the UID.
+`sync` returns `Synced { delivered, skipped, more, deferred }`. `more` means matches were left for the next run, past `max_messages` or `max_bytes`. `deferred` is the message your handler deferred (under "Handle errors"). `skipped` lists the messages from your senders that weren't handed over: `TooLarge`, whose body was never downloaded, `NotMime`, and `HandlerFailed` (below). Log them, with the UID.
 
 `sync` needs the application context too, because `receive` runs your routes.
 
@@ -215,6 +215,22 @@ match Imap::new(&account).from(senders).deliver_to(to).sync(&mut cursor).await {
 | `RateLimited` | RFC 5530's `LIMIT`, `UNAVAILABLE` or `INUSE`, or a `BYE` with one | Back off as for `Unreachable`, starting at 1 hour |
 | `Misbehaved` | A response over the limits, one that doesn't parse, or a fetch reply without the date, header or body asked for | Back off, and log the host only |
 | `Handler(laravel::Error)` | Your route's handler returned an error | The cursor stays before that message, and the next run hands it over again, as a webhook's `5xx` makes a provider retry, until it has failed in 5 runs and is skipped. Back off |
+
+**Defer a message your app can't take yet.** When your handler refuses a message for a reason of your own that will pass, such as an hourly intake limit, return `Defer` rather than an error. Nothing is wrong with the message, so it doesn't use one of its 5 tries, and it's never skipped:
+
+```rust
+use laravel_mailbox_sync::Defer;
+
+async fn family(email: InboundEmail, Params(slug): Params<String>) -> laravel::Result<()> {
+    if Intake::spent(&slug).await? { // your hourly limit
+        return Err(Defer.into());
+    }
+    // store the email
+    Ok(())
+}
+```
+
+The run stops at that message, with the cursor before it, and returns `Ok`, with `synced.deferred` set to `Deferred { uid, runs }`. The messages after it wait too, rather than being handed over before it, since your limit would defer them as well. The next scheduled run tries it again. `more` is never set with `deferred`, so don't run again at once. `checked_at` stays where it was. `runs` counts the runs in a row that deferred it, so a deferral that never ends shows as a count that keeps growing: alert when it passes what your limit explains, such as 8 runs, two hours at every fifteen minutes, for an hourly limit. A queued route can't defer, as it has already taken the message.
 
 `SyncError` is `#[non_exhaustive]`, so match with a final `_` arm, and it implements `Display` and `std::error::Error`. Its `Display` is the server's own text, such as "The IMAP server refused the login: [AUTHENTICATIONFAILED] Authentication failed.", fit to log and to show the user.
 

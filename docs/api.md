@@ -64,9 +64,9 @@ Every public item is at the crate root, as `laravel_mailbox_sync::Name`. The [RE
 | --- | --- |
 | `.rewind(uid: u32)` | Hands over the messages from `uid` on again in the next run, such as one skipped as `HandlerFailed` once the handler is fixed. The ones after it come again too |
 
-It also keeps, in private fields that it serializes too, where the next search starts, the UIDs from there on already looked at, and the UID whose hand-over failed with how many runs it failed in. Each run searches the last finished run's new mail again, in case the server's search index didn't have a message yet, and skips the UIDs already looked at.
+It also keeps, in private fields that it serializes too, where the next search starts, the UIDs from there on already looked at, the UID whose hand-over failed with how many runs it failed in, and the UID the handler deferred with how many runs in a row deferred it. A cursor saved by 0.1.0 has no deferral and loads as it is. Each run searches the last finished run's new mail again, in case the server's search index didn't have a message yet, and skips the UIDs already looked at.
 
-After a run that returns `more`, `checked_at` stays where it was. After `SyncError::Handler`, `next_uid` is still at or before the failed message, so the next run hands it over again, until `tries` runs have failed on it.
+After a run that returns `more` or `deferred`, `checked_at` stays where it was. After `SyncError::Handler`, `next_uid` is still at or before the failed message, so the next run hands it over again, until `tries` runs have failed on it. After a deferral, `next_uid` is the deferred message's UID, and no try is counted.
 
 ## Senders
 
@@ -89,15 +89,20 @@ The list has `*.sch.uk`, as English schools are `name.county.sch.uk`, so `westfi
 
 ## Results
 
-`Synced`, `Skipped` and `SkipReason` are `#[non_exhaustive]`, and `Clone` and `Debug`. `Synced` also has `Default`.
+`Synced`, `Skipped`, `SkipReason` and `Deferred` are `#[non_exhaustive]`, and `Clone` and `Debug`. `Synced` also has `Default`.
 
 | Item | Holds |
 | --- | --- |
 | `Synced.delivered: usize` | Messages handed to the mailbox routes |
 | `Synced.skipped: Vec<Skipped>` | Messages from your senders that weren't handed over |
-| `Synced.more: bool` | Matches were left for the next run, past `max_messages` or `max_bytes` |
+| `Synced.more: bool` | Matches were left for the next run, past `max_messages` or `max_bytes`. Never set with `deferred` |
+| `Synced.deferred: Option<Deferred>` | The message the handler deferred, which stopped the run before it |
 | `Skipped.uid: u32` | The UID in the cursor's folder |
 | `Skipped.reason: SkipReason` | `TooLarge`: over `max_message_size`, so its body was never downloaded. `NotMime`: its body doesn't parse as a message. `HandlerFailed`: the handler failed on it in `tries` runs, and the earlier ones returned `SyncError::Handler` |
+| `Deferred.uid: u32` | The UID in the cursor's folder |
+| `Deferred.runs: u32` | How many runs in a row deferred it, this one included. It's reset once a run moves past the message |
+
+`Defer` is a unit struct, `Copy`, `Debug` and `std::error::Error`, for a handler to return as `Err(Defer.into())` when it can't take a message yet, such as when an hourly intake limit is spent. The run stops at that message, with the cursor before it, and returns `Ok` with `deferred` set. The messages after it wait too, so none is handed over before it. No try is counted, so `tries` doesn't skip it. Only a route that runs at once can defer: a queued route has already taken the message.
 
 ## Errors
 
@@ -113,7 +118,7 @@ The list has `*.sch.uk`, as English schools are `name.county.sch.uk`, so `westfi
 | `Unreachable(String)` | DNS, connect or read timed out or failed, the connection dropped or closed with `BYE`, or the run took longer than its `timeout` | No | 422 |
 | `RateLimited(String)` | `LIMIT`, `UNAVAILABLE` or `INUSE` (RFC 5530), or a `BYE` carrying one | No | 500 |
 | `Misbehaved(String)` | `BAD`, a `NO` with no code to anything but `LOGIN`, a response over `max_message_size` plus 64 KiB, more than `max_bytes` plus 1 MiB in a run, a response sent in so many pieces that parsing it again and again would pass that too, a response that doesn't parse, a `PREAUTH` greeting, or a fetch reply without the `INTERNALDATE`, header or body it was asked for | No | 500 |
-| `Handler(laravel::Error)` | The route's handler returned an error | No | 500 |
+| `Handler(laravel::Error)` | The route's handler returned an error other than `Defer` | No | 500 |
 | `Config(String)` | The app's setup, the same for every mailbox: trace logging is on, a `.trust` PEM that isn't one, the platform's verifier failed to load, no `deliver_to`, or another folder's cursor | No | 500 |
 
 `Display` is a sentence with the server's own text, such as `The IMAP server refused the login: [AUTHENTICATIONFAILED] Authentication failed.`, not async-imap's `Debug` of the response. The text in the string variants is the server's, with the password and then the username replaced by `[redacted]` as they are, as `LOGIN` quotes them, and `Debug`-escaped, whatever the case, control characters turned into spaces, and the result cut to 200 characters. Other encodings a hostile server could echo, such as the base64 of an `AUTHENTICATE PLAIN` line, aren't caught.
