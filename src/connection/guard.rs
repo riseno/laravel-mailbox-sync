@@ -310,14 +310,12 @@ mod tests {
 
     #[tokio::test]
     async fn defuses_a_bodystructure_split_across_two_reads() {
-        // The guard reads 16 KiB at a time, so the last read ends inside `BODYSTRUCTURE (`.
-        let deep = b"* 1 FETCH (BODYSTRUCTURE ".as_slice();
-        let filler = 16 * 1024 - 7 - b"* 1 FETCH (".len();
+        // The guard reads 16 KiB at a time, so its first read ends after `BODYSTR`.
+        let line = 16 * 1024 - b"* 1 FETCH (BODYSTR".len();
         let server = [
             b"* OK ".as_slice(),
-            &vec![b'a'; filler - 7],
-            b"\r\n",
-            deep,
+            &vec![b'a'; line - b"* OK \r\n".len()],
+            b"\r\n* 1 FETCH (BODYSTRUCTURE ",
             &[b'('; 10_000],
         ]
         .concat();
@@ -325,7 +323,7 @@ mod tests {
         let (taken, result) = read(&server, LIMITS).await;
 
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
-        assert_eq!(taken.len(), filler);
+        assert_eq!(taken.len(), line);
     }
 
     #[tokio::test]
