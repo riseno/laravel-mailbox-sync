@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.0
+
+Released on 2026-12-23. Supports laravel-rust 0.5.0.
+
+- `laravel-rust` is now `=0.5.0` and `laravel-mailbox` is `0.5`, the release on laravel-rust 0.5 (it was `>=0.3.2, <0.5`). 0.1 stays the line for laravel-rust 0.4. No change to this crate's API, and the crate has no database writes of its own.
+
+### Upgrading
+
+- Move your app to laravel-rust 0.5 and `laravel-mailbox` 0.5 first. Laravel 0.5 gives a job dispatch an `Option<JobId>`, so a job of yours that binds the result of `queue::dispatch` needs to handle `None`.
+
 ## 0.1.3
 
 Released on 2026-12-21. A server limiting the account, one that isn't IMAP and a missing folder are a `422`, with a code for each kind.

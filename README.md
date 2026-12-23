@@ -9,13 +9,15 @@ A family connects its iCloud, Yahoo or Fastmail mailbox with an app password, an
 ## Requirements
 
 - Rust 1.99 or newer
-- `laravel-rust` 0.4.0 and `laravel-mailbox` 0.3.2 or newer (0.4 too)
+- `laravel-rust` 0.5.0 and `laravel-mailbox` 0.5
 
 ## Install
 
 ```toml
-laravel-mailbox-sync = "0.1"
+laravel-mailbox-sync = "0.2"
 ```
+
+0.1 is for laravel-rust 0.4 (with `laravel-mailbox` 0.3.2 to 0.4).
 
 ## At a glance
 
@@ -184,7 +186,7 @@ A string in `.from(..)` that doesn't parse makes `sync` return `SyncError::Inval
 `Sender::parse` accepts public suffixes such as `co.uk`, and shared providers' domains such as `gmail.com`, each of which matches people who don't know each other. To refuse them in your form, turn on the `public-suffix` feature and use `Sender::parse_strict`, which checks a domain against Mozilla's Public Suffix List and a list of shared mail services (in the [reference](docs/api.md#senders)). An address on one, such as `coach@gmail.com`, still parses: for a person on a shared provider, use their address. The list has `*.sch.uk`, so `westfield.sch.uk` is refused and `westfield.surrey.sch.uk` isn't.
 
 ```toml
-laravel-mailbox-sync = { version = "0.1", features = ["public-suffix"] }
+laravel-mailbox-sync = { version = "0.2", features = ["public-suffix"] }
 ```
 
 `Sender` serializes as its string, so a `db::Json<Vec<Sender>>` column holds `["westfield.sch.uk", "coach@club.org"]`, and reading it parses each one again.
@@ -316,7 +318,7 @@ Test against a real IMAP server: Dovecot in Docker, with a test CA. The `testing
 
 ```toml
 [dev-dependencies]
-laravel-mailbox-sync = { version = "0.1", features = ["testing"] }
+laravel-mailbox-sync = { version = "0.2", features = ["testing"] }
 ```
 
 ```rust
