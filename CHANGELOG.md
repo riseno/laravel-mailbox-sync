@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0
+
+Released on 2026-12-27. Supports laravel-rust 0.7.0.
+
+- `laravel-rust` is now `=0.7.0` and `laravel-mailbox` is `0.6`, the release on laravel-rust 0.7. 0.2 stays the line for laravel-rust 0.5. No change to this crate's API.
+
+### Upgrading
+
+- Move your app to laravel-rust 0.7 and `laravel-mailbox` 0.6 first, following [Laravel Rust's upgrade guide](https://github.com/laravel/rust/blob/v0.7.0/docs/upgrade.md) for 0.6 and 0.7.
+
 ## 0.2.0
 
 Released on 2026-12-23. Supports laravel-rust 0.5.0.
